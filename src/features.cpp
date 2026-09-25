@@ -28,44 +28,45 @@ void FeatureEngine::Ring::push(Sample s) noexcept {
     items[next] = s; next = (next + 1) % items.size(); count = std::min(count + 1, items.size());
 }
 void FeatureEngine::reset() noexcept {
-    trades_.clear(); ofi_.clear(); last_trade_id_ = 0; last_trade_ns_ = 0; have_top_ = false;
+    trades_.clear(); ofi_.clear(); last_trade_id_ = 0; last_trade_ns_ = 0; have_top_ = false; last_top_ = {};
 }
 void FeatureEngine::on_trade(const AggTrade& t) noexcept {
     // Binance m=true means buyer was maker, so the taker sold.
     trades_.push({t.receive_mono_ns, t.buyer_is_maker ? -t.qty_steps : t.qty_steps});
     last_trade_id_ = t.id; last_trade_ns_ = t.receive_mono_ns;
 }
-void FeatureEngine::on_book(const OrderBook& book, std::int64_t ns) noexcept {
-    if (book.state() != DataState::Synced || book.bids().empty() || book.asks().empty()) { have_top_ = false; return; }
-    const auto bid = book.bids().front(), ask = book.asks().front();
+void FeatureEngine::on_top(const TopOfBook& top) noexcept {
+    if (!top.valid()) { have_top_ = false; return; }
     if (have_top_) {
         // Cont, Kukanov and Stoikov L1 order-flow imbalance, in quantity steps.
         std::int64_t e = 0;
-        if (bid.price_ticks >= top_bid_.price_ticks) e = saturating_add(e,bid.qty_steps);
-        if (bid.price_ticks <= top_bid_.price_ticks) e = saturating_add(e,-top_bid_.qty_steps);
-        if (ask.price_ticks <= top_ask_.price_ticks) e = saturating_add(e,-ask.qty_steps);
-        if (ask.price_ticks >= top_ask_.price_ticks) e = saturating_add(e,top_ask_.qty_steps);
-        if (e != 0) ofi_.push({ns, e});
+        if (top.bid_ticks >= last_top_.bid_ticks) e = saturating_add(e, top.bid_steps);
+        if (top.bid_ticks <= last_top_.bid_ticks) e = saturating_add(e, -last_top_.bid_steps);
+        if (top.ask_ticks <= last_top_.ask_ticks) e = saturating_add(e, -top.ask_steps);
+        if (top.ask_ticks >= last_top_.ask_ticks) e = saturating_add(e, last_top_.ask_steps);
+        if (e != 0) ofi_.push({top.receive_mono_ns, e});
     }
-    top_bid_ = bid; top_ask_ = ask; have_top_ = true;
+    last_top_ = top; have_top_ = true;
 }
-Features FeatureEngine::compute(const OrderBook& book, std::int64_t now_ns) const noexcept {
+Features FeatureEngine::compute(const TopOfBook& top, const OrderBook& book, std::int64_t now_ns) const noexcept {
     Features f;
     f.last_trade_id = last_trade_id_; f.last_trade_ns = last_trade_ns_;
-    if (book.state() != DataState::Synced || book.bids().empty() || book.asks().empty()) return f;
-    const auto& b = book.bids(); const auto& a = book.asks();
+    if (book.state() != DataState::Synced || book.bids().empty() || book.asks().empty() || !top.valid()) return f;
+    f.top_update_id = top.update_id; f.top_receive_ns = top.receive_mono_ns;
+    f.top_from_ticker = top.source == TopOfBook::Source::Ticker;
     f.depth_update_id = book.last_update_id(); f.receive_mono_ns = book.last_receive_ns();
-    f.spread_ticks = a[0].price_ticks - b[0].price_ticks;
-    const auto bid = static_cast<double>(b[0].price_ticks), ask = static_cast<double>(a[0].price_ticks);
-    const auto bid_qty = static_cast<double>(b[0].qty_steps), ask_qty = static_cast<double>(a[0].qty_steps);
-    if (f.spread_ticks <= 0 || bid_qty + ask_qty <= 0) return f;
+    f.spread_ticks = top.ask_ticks - top.bid_ticks;
+    const auto bid = static_cast<double>(top.bid_ticks), ask = static_cast<double>(top.ask_ticks);
+    const auto bid_qty = static_cast<double>(top.bid_steps), ask_qty = static_cast<double>(top.ask_steps);
     f.valid = true;
     f.mid_ticks = (bid + ask) / 2.0;
     f.microprice_ticks = (ask * bid_qty + bid * ask_qty) / (bid_qty + ask_qty);
     f.spread_bps = static_cast<double>(f.spread_ticks) / f.mid_ticks * 1e4;
     f.microprice_offset_bps = (f.microprice_ticks - f.mid_ticks) / f.mid_ticks * 1e4;
+    f.obi[0] = (bid_qty - ask_qty) / (bid_qty + ask_qty); f.obi_valid[0] = true;
+    const auto& b = book.bids(); const auto& a = book.asks();
     const auto known_bids = book.known_levels(true), known_asks = book.known_levels(false);
-    for (std::size_t j = 0; j < kObiDepths.size(); ++j) {
+    for (std::size_t j = 1; j < kObiDepths.size(); ++j) {
         const auto n = kObiDepths[j];
         if (known_bids < n || known_asks < n) continue; // missing levels are invalid, not zero
         long double buy = 0, sell = 0;

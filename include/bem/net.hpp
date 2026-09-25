@@ -11,9 +11,13 @@ namespace bem {
 struct WebSocketOptions {
     // Application-level liveness probe. Binance answers {"method":"LIST_SUBSCRIPTIONS"}
     // on the /public and /market routes; a missing reply means the connection is dead
-    // even when the socket has not reported an error. Zero interval disables it.
-    std::chrono::milliseconds heartbeat_interval{5000};
-    std::chrono::milliseconds heartbeat_timeout{5000};
+    // even when the socket has not reported an error. Zero interval disables it. Once a
+    // second stays far below the 10 incoming messages per second a stream accepts.
+    std::chrono::milliseconds heartbeat_interval{1000};
+    std::chrono::milliseconds heartbeat_timeout{2000};
+    // Called on the receiving thread, in stream order, for every answered probe: proof
+    // that the connection was alive even while the market sent nothing.
+    std::function<void(std::int64_t rtt_ns)> on_heartbeat;
 };
 struct WebSocketStats {
     std::uint64_t messages{0}, heartbeats_sent{0}, heartbeat_replies{0}, heartbeat_errors{0};

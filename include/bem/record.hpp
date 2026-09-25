@@ -5,9 +5,12 @@
 #include <string_view>
 
 namespace bem {
+// ClockSync (seq=0) holds one REST server-time sample; see bem/clock.hpp. Heartbeat is an
+// ingress record (seq>0): a stream answered a liveness probe, which proves the connection
+// was alive while the book did not change.
 enum class RecordKind : std::uint8_t { ExchangeInfo=1, DepthSnapshot=2, DepthDelta=3,
                                        BookTicker=4, AggTrade=5, MarkPrice=6, Control=7,
-                                       RunInfo=8 };
+                                       RunInfo=8, ClockSync=9, Heartbeat=10 };
 constexpr std::uint32_t kMaxRecordPayload=16*1024*1024;
 struct RawRecord {
     RecordKind kind{};
@@ -18,6 +21,11 @@ struct RawRecord {
 // A seq=0 BEM3 Control record marks a capture connection generation boundary.
 std::string reconnect_control_payload(std::uint64_t generation,std::string_view reason);
 std::uint64_t parse_reconnect_control(std::string_view payload);
+// {"stream":"public"|"market","rtt_ns":N}
+std::string heartbeat_payload(std::string_view stream,std::int64_t rtt_ns);
+std::string_view parse_heartbeat_stream(std::string_view payload);
+// "fnv1a64:<hex>" of the text, for configuration fingerprints in RunInfo.
+std::string fingerprint(std::string_view text);
 // BEM3 record: 40-byte little-endian header (magic, size, CRC32, kind, ingress sequence,
 // monotonic and UTC receive time) and the raw payload. The CRC covers header and payload.
 // BEM2 files (payload-only CRC, no sequence) remain readable.

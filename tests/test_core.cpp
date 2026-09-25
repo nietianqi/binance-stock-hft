@@ -1,5 +1,6 @@
 #include "bem/async_recorder.hpp"
 #include "bem/book.hpp"
+#include "bem/clock.hpp"
 #include "bem/decimal.hpp"
 #include "bem/engine.hpp"
 #include "bem/json.hpp"
@@ -41,7 +42,7 @@ constexpr auto delta1=R"({"e":"depthUpdate","E":1000,"s":"NVDAUSDT","U":99,"u":1
 constexpr auto delta2=R"({"e":"depthUpdate","E":1100,"s":"NVDAUSDT","U":102,"u":102,"pu":101,"b":[["179.99","0"]],"a":[["180.02","3.00"]]})";
 constexpr auto trade=R"({"e":"aggTrade","E":1200,"s":"NVDAUSDT","a":23,"p":"180.01","q":"0.50","T":1199,"m":false})";
 constexpr auto mark180=R"({"e":"markPriceUpdate","E":1100,"s":"NVDAUSDT","p":"180.00000000","i":"180.00","r":"0.00010000","T":2000})";
-constexpr bem::EngineConfig kNoWarmup{300'000'000,0,3'000'000'000};
+constexpr bem::EngineConfig kNoWarmup{.stabilize_ns=0};
 
 bem::DepthDelta delta(std::uint64_t first,std::uint64_t last,std::uint64_t previous,std::int64_t ns,
                       std::vector<bem::Level> bids,std::vector<bem::Level> asks){
@@ -108,7 +109,7 @@ void test_rules(){
 }
 void test_book(){
     const auto g=bem::parse_exchange_grid(exchange,"NVDAUSDT");
-    bem::MarketEngine e(bem::parse_instrument_rules(exchange,"NVDAUSDT"),{300'000'000,100'000'000,3'000'000'000});
+    bem::MarketEngine e(bem::parse_instrument_rules(exchange,"NVDAUSDT"),{.stabilize_ns=100'000'000});
     auto d1=bem::parse_depth_delta(delta1,"NVDAUSDT",g,1'000'000'000);
     check(e.on_depth(d1),"buffer event");
     check(e.health(1'000'000'000).reason=="AWAITING_SNAPSHOT","bootstrap state");
@@ -127,7 +128,10 @@ void test_book(){
     check(h.state==bem::RunState::Ready,"ready state");
     check(h.features.spread_ticks==2,"spread ticks");
     check(h.features.trade_imbalance_1s>0.99,"aggressor buy");
-    check(e.health(1'500'000'001).reason=="STALE_BOOK","stale book halts");
+    // Depth pushes only on change: a quiet book on live streams stays READY.
+    e.on_liveness(bem::Stream::Public,4'000'000'000);e.on_liveness(bem::Stream::Market,4'000'000'000);
+    check(e.health(4'050'000'000).state==bem::RunState::Ready,"quiet but alive is not stale");
+    check(e.health(7'000'000'001).reason=="STALE_PUBLIC_STREAM","silent public stream halts");
     check(e.health(1'099'000'000).reason=="FUTURE_BOOK","book newer than clock");
     check(!e.on_depth(bem::parse_depth_delta(delta1,"NVDAUSDT",g,1'300'000'000)),"old event after bridge rejected");
     check(e.book().error()=="duplicate or out-of-order depth event","old event is not silently dropped");
@@ -302,6 +306,27 @@ void test_parser(){
     check(mark.mark_atoms==18'001'234'567LL && mark.funding_rate_atoms==-100,"mark precision and funding");
     fails([&]{(void)bem::parse_mark_price(R"({"s":"TSLAUSDT","p":"180","i":"180","r":"0","E":1,"T":2})","NVDAUSDT",1);});
 }
+void test_clock(){
+    // Server 1000.105 s, local request 1000.000 s and response 1000.010 s: offset +100 ms, +/-5 ms.
+    const bem::ClockSample sample{1'000'105,1'000'000'000'000,1'000'010'000'000};
+    const auto clock=bem::estimate_clock(sample);
+    check(clock.offset_ns==100'000'000 && clock.uncertainty_ns==5'000'000 && clock.samples==1,"clock estimate");
+    const auto back=bem::parse_clock_sync(bem::clock_sync_payload(sample));
+    check(back.server_ms==sample.server_ms && back.request_utc_ns==sample.request_utc_ns &&
+          back.response_utc_ns==sample.response_utc_ns,"clock sync payload roundtrip");
+    fails([]{(void)bem::estimate_clock({1,20,10});});
+    fails([]{(void)bem::parse_clock_sync(R"({"server_ms":1})");});
+    bem::StreamStats stats;
+    stats.arrived(1'000'000'000);stats.arrived(1'500'000'000);
+    check(stats.count==2 && stats.max_gap_ns==500'000'000,"arrival gap");
+    stats.aged_by(2'000'000'000,1'995,{});
+    check(stats.aged==0,"no age without a clock estimate");
+    stats.aged_by(2'000'000'000,2'095,clock);   // 2.000 s + 100 ms offset - 2.095 s = 5 ms
+    stats.aged_by(2'000'000'000,2'200,clock);   // event after the corrected receive time
+    check(stats.aged==2 && stats.negative_age==1 && stats.age.max_ns()==5'000'000,"clock-corrected age");
+    check(bem::stream_index(bem::RecordKind::DepthDelta)==0 && bem::stream_index(bem::RecordKind::MarkPrice)==3 &&
+          bem::stream_index(bem::RecordKind::ClockSync)==4,"stream index");
+}
 void test_record(){
     const auto control=bem::reconnect_control_payload(1,"scheduled");
     check(bem::parse_reconnect_control(control)==1,"reconnect control roundtrip");
@@ -310,6 +335,9 @@ void test_record(){
     fails([&]{(void)bem::reconnect_control_payload(0,"scheduled");});
     fails([&]{(void)bem::parse_reconnect_control(R"({"event":"reconnect","generation":0,"reason":"scheduled"})");});
     fails([&]{(void)bem::parse_reconnect_control(R"({"event":"other","generation":1,"reason":"scheduled"})");});
+    check(bem::parse_reconnect_control(bem::reconnect_control_payload(3,"bootstrap_timeout"))==3,
+          "bootstrap timeout control roundtrip");
+    fails([&]{(void)bem::reconnect_control_payload(1,"unknown");});
     const auto path=(std::filesystem::temp_directory_path()/"bem_core_test.bem").string();
     std::filesystem::remove(path);
     {
@@ -438,8 +466,8 @@ void test_paper(){
         bem::PaperBroker broker(limits);
         (void)broker.submit(bem::PaperSide::Buy,18000,100,*market,1'390'000'000);
         broker.advance(1'410'000'000,*market);
-        check(market->health(1'410'000'000).reason=="STALE_BOOK","book is stale at ACK");
-        check(broker.orders().front().state==bem::PaperState::Open,"stale local data does not reject");
+        check(market->health(1'410'000'000).state==bem::RunState::Ready,"a quiet book is not stale");
+        check(broker.orders().front().state==bem::PaperState::Open,"quiet local data does not reject");
         check(broker.cancel_all(1'410'000'000)==1 && broker.cancel_all(1'410'000'000)==0,"policy cancels once");
     }
     {
@@ -540,7 +568,7 @@ void test_paper(){
 }
 int main(){
     try{test_decimal();test_rules();test_book();test_snapshot_bridge();test_known_range();test_engine_health();
-        test_features();test_bbo_check();test_parser();test_record();test_async_record();test_spsc();test_latency();test_paper();
+        test_features();test_bbo_check();test_parser();test_clock();test_record();test_async_record();test_spsc();test_latency();test_paper();
         std::cout<<"PASS "<<assertions<<" assertions\n";return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}
 }

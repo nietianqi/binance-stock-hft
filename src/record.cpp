@@ -43,17 +43,19 @@ std::uint32_t checksum_v3(HeaderV3 h,std::string_view payload) {
     return ~crc_update(crc_update(0xFFFFFFFFu,&h,sizeof(h)),payload.data(),payload.size());
 }
 bool valid_kind(std::uint8_t kind) {
-    return kind>=1 && kind<=static_cast<std::uint8_t>(RecordKind::RunInfo);
+    return kind>=1 && kind<=static_cast<std::uint8_t>(RecordKind::Heartbeat);
 }
 bool ingress_kind(RecordKind kind){
     return kind==RecordKind::DepthDelta || kind==RecordKind::BookTicker ||
-           kind==RecordKind::AggTrade || kind==RecordKind::MarkPrice;
+           kind==RecordKind::AggTrade || kind==RecordKind::MarkPrice || kind==RecordKind::Heartbeat;
+}
+bool reconnect_reason(std::string_view reason){
+    return reason=="scheduled" || reason=="public_stream" || reason=="market_stream" ||
+           reason=="bbo_mismatch" || reason=="depth_invalid" || reason=="bootstrap_timeout";
 }
 }
 std::string reconnect_control_payload(std::uint64_t generation,std::string_view reason){
-    if(generation==0 || (reason!="scheduled" && reason!="public_stream" &&
-       reason!="market_stream" && reason!="bbo_mismatch" && reason!="depth_invalid"))
-        throw std::invalid_argument("invalid reconnect control");
+    if(generation==0 || !reconnect_reason(reason))throw std::invalid_argument("invalid reconnect control");
     return "{\"event\":\"reconnect\",\"generation\":"+std::to_string(generation)+
            ",\"reason\":\""+std::string(reason)+"\"}";
 }
@@ -63,11 +65,27 @@ std::uint64_t parse_reconnect_control(std::string_view payload){
     if(event.empty() || generation.empty() || reason.empty() ||
        json_string(event)!="reconnect")throw std::invalid_argument("invalid reconnect control");
     const auto number=json_u64(generation);
-    const auto why=json_string(reason);
-    if(number==0 || (why!="scheduled" && why!="public_stream" &&
-       why!="market_stream" && why!="bbo_mismatch" && why!="depth_invalid"))
-        throw std::invalid_argument("invalid reconnect control");
+    if(number==0 || !reconnect_reason(json_string(reason)))throw std::invalid_argument("invalid reconnect control");
     return number;
+}
+std::string heartbeat_payload(std::string_view stream,std::int64_t rtt_ns){
+    if((stream!="public" && stream!="market") || rtt_ns<0)throw std::invalid_argument("invalid heartbeat");
+    return "{\"stream\":\""+std::string(stream)+"\",\"rtt_ns\":"+std::to_string(rtt_ns)+"}";
+}
+std::string_view parse_heartbeat_stream(std::string_view payload){
+    const auto stream=json_member(payload,"stream");
+    if(stream.empty())throw std::invalid_argument("invalid heartbeat record");
+    const auto name=json_string(stream);
+    if(name!="public" && name!="market")throw std::invalid_argument("invalid heartbeat record");
+    return name;
+}
+std::string fingerprint(std::string_view text){
+    std::uint64_t hash=0xcbf29ce484222325ull;
+    for(unsigned char c:text){hash^=c;hash*=0x100000001b3ull;}
+    constexpr char digits[]="0123456789abcdef";
+    std::string out="fnv1a64:";
+    for(int shift=60;shift>=0;shift-=4)out.push_back(digits[(hash>>shift)&0xFu]);
+    return out;
 }
 RecordWriter::RecordWriter(const std::string& path) {
     if(std::filesystem::exists(path))

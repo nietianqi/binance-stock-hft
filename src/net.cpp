@@ -37,18 +37,20 @@ public:
         if(!json_member(message,"stream").empty())return false;
         const auto id=json_member(message,"id");
         if(id.empty())return false;
-        std::lock_guard lock(mutex_);
-        if(!json_member(message,"error").empty()){
-            if(stats_)++stats_->heartbeat_errors;
-            throw std::runtime_error("WebSocket subscription heartbeat rejected");
-        }
-        if(outstanding_ && id==std::to_string(id_)){
-            outstanding_=false;next_=now+options_.heartbeat_interval;
-            if(stats_){
-                ++stats_->heartbeat_replies;
-                stats_->heartbeat_rtt.observe(std::chrono::duration_cast<std::chrono::nanoseconds>(now-sent_).count());
+        std::int64_t rtt_ns=-1;
+        {
+            std::lock_guard lock(mutex_);
+            if(!json_member(message,"error").empty()){
+                if(stats_)++stats_->heartbeat_errors;
+                throw std::runtime_error("WebSocket subscription heartbeat rejected");
+            }
+            if(outstanding_ && id==std::to_string(id_)){
+                outstanding_=false;next_=now+options_.heartbeat_interval;
+                rtt_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(now-sent_).count();
+                if(stats_){++stats_->heartbeat_replies;stats_->heartbeat_rtt.observe(rtt_ns);}
             }
         }
+        if(rtt_ns>=0 && options_.on_heartbeat)options_.on_heartbeat(rtt_ns);
         return true;
     }
 private:
@@ -87,10 +89,17 @@ std::wstring wide(std::string_view s) {
     return r;
 }
 Handle session(){
-    Handle h(WinHttpOpen(L"bem-readonly/0.4",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    Handle h(WinHttpOpen(L"bem-readonly/0.5",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                          WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0));
     if(!h.h)throw std::runtime_error("WinHttpOpen failed");
     return h;
+}
+// One process-wide session for REST calls. Its connection pool keeps TLS connections alive
+// between requests, so snapshots and clock samples cost one round trip instead of a new
+// handshake; a clock sample's uncertainty is half that round trip.
+HINTERNET rest_session(){
+    static const Handle shared=session();
+    return shared.h;
 }
 // WinHTTP applies no timeout to synchronous WebSocket receives. Closing the handle from
 // another thread cancels a blocked receive, so stop and heartbeat loss abort through here.
@@ -125,7 +134,7 @@ private:
 };
 }
 std::string https_get(std::string_view host,std::string_view path){
-    auto s=session();Handle c(WinHttpConnect(s.h,wide(host).c_str(),INTERNET_DEFAULT_HTTPS_PORT,0));
+    Handle c(WinHttpConnect(rest_session(),wide(host).c_str(),INTERNET_DEFAULT_HTTPS_PORT,0));
     if(!c.h)throw std::runtime_error("WinHttpConnect failed");
     Handle r(WinHttpOpenRequest(c.h,L"GET",wide(path).c_str(),nullptr,WINHTTP_NO_REFERER,
                                 WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE));
@@ -219,6 +228,7 @@ void websocket_read(std::string_view host,std::string_view path,std::stop_token 
 #include <csignal>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 namespace bem {
 namespace {
@@ -274,10 +284,28 @@ std::string lowercase(std::string s){
     return s;
 }
 }
+// Reused easy handles keep their TLS connections alive between REST calls (snapshots,
+// clock samples); curl_easy_reset clears options but keeps the connection cache.
+class CurlPool {
+public:
+    ~CurlPool(){for(auto* h:idle_)curl_easy_cleanup(h);}
+    CURL* take(){
+        std::lock_guard lock(mutex_);
+        if(idle_.empty())return curl_easy_init();
+        auto* h=idle_.back();idle_.pop_back();curl_easy_reset(h);
+        return h;
+    }
+    void give(CURL* h){std::lock_guard lock(mutex_);idle_.push_back(h);}
+private:
+    std::mutex mutex_;
+    std::vector<CURL*> idle_;
+};
 std::string https_get(std::string_view host,std::string_view path){
     static std::once_flag global;
     std::call_once(global,[]{if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK)throw std::runtime_error("curl init failed");});
-    CURL* curl=curl_easy_init();if(!curl)throw std::runtime_error("curl init failed");
+    static CurlPool pool;
+    std::unique_ptr<CURL,std::function<void(CURL*)>> handle(pool.take(),[](CURL* h){pool.give(h);});
+    CURL* curl=handle.get();if(!curl)throw std::runtime_error("curl init failed");
     std::string url="https://"+std::string(host)+std::string(path),body;
     curl_easy_setopt(curl,CURLOPT_URL,url.c_str());
     curl_easy_setopt(curl,CURLOPT_WRITEFUNCTION,append_curl);
@@ -288,7 +316,6 @@ std::string https_get(std::string_view host,std::string_view path){
     curl_easy_setopt(curl,CURLOPT_SSL_VERIFYPEER,1L);
     curl_easy_setopt(curl,CURLOPT_SSL_VERIFYHOST,2L);
     const auto result=curl_easy_perform(curl);long status=0;curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);
-    curl_easy_cleanup(curl);
     if(result!=CURLE_OK)throw std::runtime_error("HTTPS request failed");
     if(status!=200)throw std::runtime_error("HTTPS status "+std::to_string(status));
     return body;

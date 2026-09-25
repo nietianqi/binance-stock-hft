@@ -216,6 +216,8 @@ AggTrade parse_agg_trade(std::string_view raw, std::string_view expected_symbol,
     t.normal_qty_steps=t.qty_steps;
     if (auto nq=json_member(json,"nq"); !nq.empty()) t.normal_qty_steps=grid.qty_steps(json_string(nq));
     t.exchange_time_ms=json_i64(required(json,"T")); t.receive_mono_ns=receive_mono_ns;
+    t.event_time_ms=t.exchange_time_ms;
+    if (auto e=json_member(json,"E"); !e.empty()) t.event_time_ms=json_i64(e);
     t.buyer_is_maker=json_bool(required(json,"m"));
     if(t.id==0 || t.qty_steps<=0 || t.normal_qty_steps>t.qty_steps || t.exchange_time_ms<=0 || t.receive_mono_ns<=0)
         throw std::invalid_argument("invalid aggregate trade");
