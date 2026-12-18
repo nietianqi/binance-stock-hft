@@ -5,6 +5,7 @@
 #include "bem/engine.hpp"
 #include "bem/json.hpp"
 #include "bem/latency.hpp"
+#include "bem/live_risk.hpp"
 #include "bem/paper.hpp"
 #include "bem/record.hpp"
 #include "bem/spsc.hpp"
@@ -411,6 +412,77 @@ void test_latency(){
     h.observe(2'000'000'000);
     check(h.quantile_upper_us(1000)==2'000'001,"overflow bucket reports the maximum");
 }
+void test_live_risk(){
+    constexpr auto config=R"({"status":"specification_only_no_live_adapter","venue":"binance_usdm_live",
+        "symbol_allowlist":["NVDAUSDT"],"margin_mode_required":"ISOLATED",
+        "position_mode_required":"ONE_WAY","settlement_asset":"USDT",
+        "target_order_notional_usdt":[50,100],
+        "max_order_notional_usdt":100,"max_symbol_notional_usdt":500,
+        "max_account_notional_usdt":1000,"target_leverage":5,"max_leverage":5,
+        "daily_warning_loss_usdt":20,"daily_stop_new_loss_usdt":30,
+        "daily_hard_loss_usdt":50,"cumulative_hard_loss_usdt":200,
+        "maker_only_open":true,"maker_only_close":true,"taker_exit_reasons":[],
+        "actual_fee_source":"GET /fapi/v1/commissionRate",
+        "requires_private_order_and_account_reconciliation":true,
+        "requires_positive_out_of_sample_net_edge":false})";
+    auto limits=bem::parse_live_risk_limits(config);
+    check(!limits.enabled && limits.max_order_atoms==100*bem::kAtomScale,"production config cannot place orders");
+    bem::LiveAccountView a;
+    a.reconciled=a.fresh=a.private_stream_healthy=a.isolated=a.one_way=a.usdt_settled=true;
+    a.actual_fees_known=a.market_ready=a.loss_baseline_known=true;
+    a.unknown_orders=false;a.leverage=5;
+    a.symbol_worst_notional_atoms=400*bem::kAtomScale;
+    a.account_worst_notional_atoms=900*bem::kAtomScale;
+    a.affordable_additional_notional_atoms=100*bem::kAtomScale;
+    bem::LiveOrderProposal o{"NVDAUSDT",true,false,false,bem::LiveExitReason::None,
+                             200*bem::kAtomScale,bem::kAtomScale/2};
+    check(!bem::check_live_order(limits,a,o).allow,"specification status closes gate");
+    limits.enabled=true; // exercise the future adapter's final decision function
+    check(bem::check_live_order(limits,a,o).allow,"exact notional limits allowed");
+    o.qty_atoms+=1;
+    check(!bem::check_live_order(limits,a,o).allow,"one atom over order cap blocked");
+    o.qty_atoms-=1;
+    a.affordable_additional_notional_atoms=99*bem::kAtomScale;
+    check(!bem::check_live_order(limits,a,o).allow,"margin capacity blocks entry");
+    a.affordable_additional_notional_atoms=100*bem::kAtomScale;
+    a.daily_loss_atoms=20*bem::kAtomScale;
+    check(bem::check_live_order(limits,a,o).warning,"daily warning emitted");
+    a.daily_loss_atoms=30*bem::kAtomScale;
+    check(bem::check_live_order(limits,a,o).stop_new &&
+          !bem::check_live_order(limits,a,o).allow,"daily stop blocks entry");
+    a.position_qty_atoms=bem::kAtomScale;
+    o.buy=false;o.reduce_only=true;o.taker=true;o.exit_reason=bem::LiveExitReason::HardStop;
+    check(!bem::check_live_order(limits,a,o).allow,"taker close blocked by maker-only policy");
+    o.taker=false;
+    check(bem::check_live_order(limits,a,o).allow,"maker reduce-only exit remains allowed");
+    a.daily_loss_atoms=50*bem::kAtomScale;
+    check(bem::check_live_order(limits,a,o).cancel_all,"daily hard stop requests cancel all");
+    a.cumulative_loss_atoms=200*bem::kAtomScale;
+    check(bem::check_live_order(limits,a,o).cancel_all,"cumulative hard stop requests cancel all");
+    o.reduce_only=false;
+    check(!bem::check_live_order(limits,a,o).allow,"taker entry prohibited");
+    o.reduce_only=true;o.qty_atoms=a.position_qty_atoms+1;
+    check(!bem::check_live_order(limits,a,o).allow,"reduce-only cannot reverse known position");
+    o.qty_atoms=bem::kAtomScale/2;
+    a.unknown_orders=true;
+    check(!bem::check_live_order(limits,a,o).allow,"unknown orders close even exit gate");
+    a.unknown_orders=false;a.leverage=6;
+    check(!bem::check_live_order(limits,a,o).allow,"leverage above maximum blocked");
+    a.leverage=5;o.symbol="BTCUSDT";
+    check(!bem::check_live_order(limits,a,o).allow,"non-allowlisted symbol blocked");
+}
+void test_flow_overflow(){
+    auto market=ready_market();
+    bem::FeatureEngine features;
+    bem::AggTrade sample_trade;
+    sample_trade.qty_steps=1;sample_trade.receive_mono_ns=1'200'000'000;
+    for(std::uint64_t id=1;id<=4'200;++id){sample_trade.id=id;features.on_trade(sample_trade);}
+    check(features.flow_overflows()>0,"bounded flow ring reports overwritten live samples");
+    check(features.compute(market->top(),market->book(),1'200'000'000).flow_truncated,
+          "flow features flag incomplete one-second windows");
+    check(!features.compute(market->top(),market->book(),2'300'000'000).flow_truncated,
+          "truncated window clears after its maximum horizon");
+}
 void test_paper(){
     const bem::PaperLimits limits{100,100,10'000'000,20'000'000,32};
     {
@@ -421,19 +493,19 @@ void test_paper(){
         const auto id=broker.submit(bem::PaperSide::Buy,18001,100,*market,1'100'000'000);
         fails([&]{(void)broker.submit(bem::PaperSide::Buy,18001,100,*market,1'100'000'000);});
         fails([&]{(void)broker.submit(bem::PaperSide::Sell,18001,100,*market,1'100'000'000);});
-        auto t=bem::parse_agg_trade(trade,"NVDAUSDT",g,1'105'000'000);
+        auto t=bem::parse_agg_trade(trade,"NVDAUSDT",g,1'104'000'000);
         t.buyer_is_maker=true;
         broker.on_trade(t,*market);
-        check(broker.orders().front().filled_steps==0,"no fill before ack");
+        check(broker.orders().front().filled_steps==0,"no fill before exchange arrival");
         t.receive_mono_ns=1'110'000'000;t.id=24;
         broker.on_trade(t,*market);
         check(broker.orders().front().filled_steps==50,"paper partial fill");
-        t.receive_mono_ns=1'105'000'000;
+        t.receive_mono_ns=1'104'000'000;
         broker.on_trade(t,*market);
         check(broker.orders().front().filled_steps==50,"duplicate trade cannot fill twice");
         t.id=25;
         broker.on_trade(t,*market);
-        check(broker.orders().front().filled_steps==50,"late earlier trade cannot fill after ack");
+        check(broker.orders().front().filled_steps==50,"trade before arrival cannot fill after ACK");
         check(broker.cancel(id,1'115'000'000),"cancel requested");
         t.receive_mono_ns=1'120'000'000;t.id=26;
         broker.on_trade(t,*market);
@@ -445,11 +517,12 @@ void test_paper(){
         auto market=ready_market();
         bem::PaperBroker reject(limits);
         check(reject.submit(bem::PaperSide::Buy,18001,100,*market,1'100'000'000)==1,"paper deterministic id");
+        reject.advance(1'105'000'000,*market);
         check(market->on_depth(delta(103,103,102,1'105'000'000,{},{{18001,300}})),"move ask to paper quote");
         reject.on_book(*market,1'105'000'000);
         reject.advance(1'110'000'000,*market);
-        check(reject.orders().front().state==bem::PaperState::Rejected &&
-              reject.orders().front().reject_reason=="GTX post-only would cross at ACK","post-only reject at ack");
+        check(reject.orders().front().state==bem::PaperState::Open,
+              "cross after arrival does not retroactively reject GTX");
     }
     {   // An ACK due before the next book frame must use the preceding book.
         auto market=ready_market();
@@ -460,6 +533,55 @@ void test_paper(){
         broker.on_book(*market,1'130'000'000);
         check(broker.orders().front().state==bem::PaperState::Open,
               "later book cannot retroactively reject prior ACK");
+    }
+    {   // GTX is decided on exchange arrival, and an adverse print may precede ACK.
+        auto market=ready_market();
+        bem::PaperBroker broker(limits);
+        (void)broker.submit(bem::PaperSide::Buy,18001,100,*market,1'100'000'000);
+        broker.advance(1'105'000'000,*market);
+        broker.on_trade(agg(80,18000,100,100,true,1'107'000'000),*market);
+        check(broker.orders().front().state==bem::PaperState::Filled &&
+              !broker.orders().front().acknowledged,"fill between arrival and ACK");
+        bem::PaperBroker rejected(limits);
+        (void)rejected.submit(bem::PaperSide::Buy,18001,100,*market,1'100'000'000);
+        check(market->on_depth(delta(103,103,102,1'105'000'000,{},{{18001,300}})),"cross at arrival");
+        rejected.advance(1'105'000'000,*market);
+        check(rejected.orders().front().state==bem::PaperState::Rejected &&
+              rejected.orders().front().reject_reason=="GTX post-only would cross at arrival",
+              "cross at arrival rejects even if the book later recovers");
+    }
+    {   // A delayed public print is matched by exchange time across local cancel completion.
+        auto market=ready_market();
+        bem::PaperBroker broker(limits);
+        (void)broker.submit(bem::PaperSide::Buy,18000,100,*market,1'100'000'000);
+        broker.advance(1'110'000'000,*market);
+        check(broker.cancel(1,1'111'000'000),"cancel in flight");
+        broker.advance(1'140'000'000,*market);
+        check(broker.orders().front().state==bem::PaperState::Canceled,"local cancel completed");
+        auto late=agg(81,17999,100,100,true,1'180'000'000);
+        late.event_mono_ns=1'125'000'000;
+        broker.on_trade(late,*market);
+        check(broker.position_steps()==100 && broker.late_fills()==1 &&
+              broker.orders().front().state==bem::PaperState::Filled,
+              "late print before cancel effective fills despite local cancellation");
+        auto after=agg(82,17999,100,100,true,1'190'000'000);
+        after.event_mono_ns=1'150'000'000;
+        broker.on_trade(after,*market);
+        check(broker.position_steps()==100,"print after cancel effective has no additional fill");
+    }
+    {   // Emergency taker action can only reduce a known position with no live orders.
+        auto market=ready_market();
+        bem::PaperBroker broker(limits);
+        (void)broker.submit(bem::PaperSide::Buy,18000,100,*market,1'100'000'000);
+        broker.advance(1'110'000'000,*market);
+        broker.on_trade(agg(83,17999,100,100,true,1'120'000'000),*market);
+        check(broker.position_steps()==100 && broker.position_entry_ticks()==18000,
+              "entry basis tracks the filled price");
+        const auto id=broker.flatten(*market,1'130'000'000);
+        check(id==2 && broker.position_steps()==0 && broker.fills().back().type==bem::FillType::Taker &&
+              broker.orders().back().reduce_only && broker.orders().back().state==bem::PaperState::Filled,
+              "emergency taker closes but never reverses inventory");
+        fails([&]{(void)broker.flatten(*market,1'140'000'000);});
     }
     {   // A quiet book at ACK is a risk-policy matter, not an exchange reject.
         auto market=ready_market();
@@ -542,14 +664,14 @@ void test_paper(){
         check(optimistic.orders().front().filled_steps==70,"only new crossing quantity fills");
         check(conservative.orders().front().filled_steps==0,"conservative bound ignores counterfactual quote fills");
     }
-    {   // A book frame received before ACK cannot fill an order even if replayed later.
+    {   // A crossing after exchange arrival can fill despite preceding local ACK.
         auto market=ready_market();
         bem::PaperBroker broker({100,100,10'000'000,20'000'000,32,bem::kOptimisticQueue});
         (void)broker.submit(bem::PaperSide::Buy,18001,100,*market,1'100'000'000);
         broker.advance(1'120'000'000,*market);
         check(market->on_depth(delta(103,103,102,1'105'000'000,{},{{18001,50}})),"late pre-ACK book frame");
         broker.on_book(*market,1'105'000'000);
-        check(broker.orders().front().filled_steps==0,"pre-ACK crossing cannot fill");
+        check(broker.orders().front().filled_steps==50,"post-arrival crossing may fill before local ACK");
     }
     {   // Exchange rules at submit.
         auto market=ready_market();
@@ -567,8 +689,8 @@ void test_paper(){
 }
 }
 int main(){
-    try{test_decimal();test_rules();test_book();test_snapshot_bridge();test_known_range();test_engine_health();
-        test_features();test_bbo_check();test_parser();test_clock();test_record();test_async_record();test_spsc();test_latency();test_paper();
+    try{test_decimal();test_live_risk();test_rules();test_book();test_snapshot_bridge();test_known_range();test_engine_health();
+        test_features();test_bbo_check();test_parser();test_clock();test_record();test_async_record();test_spsc();test_latency();test_flow_overflow();test_paper();
         std::cout<<"PASS "<<assertions<<" assertions\n";return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}
 }

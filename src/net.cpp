@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
+#include <cwchar>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -88,6 +91,11 @@ std::wstring wide(std::string_view s) {
     for(unsigned char c:s){if(c<0x21 || c>0x7E)throw std::invalid_argument("non-ASCII endpoint");r.push_back(c);}
     return r;
 }
+std::wstring header_wide(std::string_view s) {
+    std::wstring r;r.reserve(s.size());
+    for(unsigned char c:s){if(c<0x20 || c>0x7e)throw std::invalid_argument("invalid HTTPS header");r.push_back(c);}
+    return r;
+}
 Handle session(){
     Handle h(WinHttpOpen(L"bem-readonly/0.5",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                          WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0));
@@ -133,6 +141,49 @@ private:
     std::atomic<bool> aborted_{false};
 };
 }
+HttpResponse https_request(const HttpRequest& request){
+    if(request.method!="GET" && request.method!="POST" && request.method!="PUT" && request.method!="DELETE")
+        throw std::invalid_argument("unsupported HTTPS method");
+    if(request.host.empty() || request.path.empty() || request.path[0]!='/' || request.body.size()>16384)
+        throw std::invalid_argument("invalid HTTPS request");
+    Handle c(WinHttpConnect(rest_session(),wide(request.host).c_str(),INTERNET_DEFAULT_HTTPS_PORT,0));
+    if(!c.h)throw std::runtime_error("WinHttpConnect failed");
+    Handle r(WinHttpOpenRequest(c.h,wide(request.method).c_str(),wide(request.path).c_str(),nullptr,
+                                WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE));
+    if(!r.h)throw std::runtime_error("WinHttpOpenRequest failed");
+    WinHttpSetTimeouts(r.h,5000,5000,5000,10000);
+    for(const auto& [name,value]:request.headers){
+        if(name.empty() || name.find(':')!=std::string::npos)throw std::invalid_argument("invalid HTTPS header");
+        const auto header=header_wide(name)+L": "+header_wide(value);
+        if(!WinHttpAddRequestHeaders(r.h,header.c_str(),static_cast<DWORD>(header.size()),WINHTTP_ADDREQ_FLAG_ADD))
+            throw std::runtime_error("WinHttpAddRequestHeaders failed");
+    }
+    if(!WinHttpSendRequest(r.h,WINHTTP_NO_ADDITIONAL_HEADERS,0,
+                           request.body.empty()?WINHTTP_NO_REQUEST_DATA:const_cast<char*>(request.body.data()),
+                           static_cast<DWORD>(request.body.size()),static_cast<DWORD>(request.body.size()),0) ||
+       !WinHttpReceiveResponse(r.h,nullptr))throw std::runtime_error("HTTPS request failed");
+    DWORD status=0,size=sizeof(status);
+    if(!WinHttpQueryHeaders(r.h,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX,&status,&size,WINHTTP_NO_HEADER_INDEX))
+        throw std::runtime_error("HTTPS status unavailable");
+    HttpResponse response;response.status=static_cast<int>(status);
+    const auto number_header=[&](const wchar_t* name)->int{
+        wchar_t value[32]{};DWORD bytes=sizeof(value);
+        if(!WinHttpQueryHeaders(r.h,WINHTTP_QUERY_CUSTOM,name,value,&bytes,WINHTTP_NO_HEADER_INDEX))return -1;
+        wchar_t* end=nullptr;const long parsed=std::wcstol(value,&end,10);
+        return end!=value && *end==0 && parsed>=0 && parsed<=std::numeric_limits<int>::max()
+            ?static_cast<int>(parsed):-1;
+    };
+    response.used_weight_1m=number_header(L"x-mbx-used-weight-1m");
+    response.retry_after_seconds=number_header(L"Retry-After");
+    std::array<char,32768> buf{};
+    while(true){DWORD got=0;if(!WinHttpReadData(r.h,buf.data(),static_cast<DWORD>(buf.size()),&got))
+            throw std::runtime_error("HTTPS read failed");
+        if(!got)break;response.body.append(buf.data(),got);
+        if(response.body.size()>kMaxResponse)throw std::runtime_error("HTTPS response too large");
+    }
+    return response;
+}
 std::string https_get(std::string_view host,std::string_view path){
     Handle c(WinHttpConnect(rest_session(),wide(host).c_str(),INTERNET_DEFAULT_HTTPS_PORT,0));
     if(!c.h)throw std::runtime_error("WinHttpConnect failed");
@@ -171,6 +222,7 @@ void websocket_read(std::string_view host,std::string_view path,std::stop_token 
     WebSocketHandle ws(WinHttpWebSocketCompleteUpgrade(r.h,0));
     if(!ws.get())throw std::runtime_error("WebSocket upgrade failed");
     r=Handle{};
+    if(options.on_connected)options.on_connected();
     Heartbeat heartbeat(options,stats);
     std::atomic<bool> heartbeat_lost{false};
     std::stop_callback abort_on_stop(stop,[&]{ws.abort();});
@@ -237,6 +289,24 @@ size_t append_curl(char* ptr,size_t size,size_t count,void* opaque){
     if(out.size()+n>kMaxResponse)return 0;
     out.append(ptr,n);return n;
 }
+size_t read_curl_header(char* ptr,size_t size,size_t count,void* opaque){
+    const auto n=size*count;
+    std::string_view line(ptr,n);
+    const auto parse=[&](std::string_view name,int& target){
+        if(line.size()<name.size())return;
+        for(std::size_t i=0;i<name.size();++i)
+            if(std::tolower(static_cast<unsigned char>(line[i]))!=name[i])return;
+        line.remove_prefix(name.size());
+        while(!line.empty()&&line.front()==' ')line.remove_prefix(1);
+        int value=-1;
+        const auto result=std::from_chars(line.data(),line.data()+line.size(),value);
+        if(result.ec==std::errc{}&&value>=0)target=value;
+    };
+    auto& response=*static_cast<HttpResponse*>(opaque);
+    parse("x-mbx-used-weight-1m:",response.used_weight_1m);
+    parse("retry-after:",response.retry_after_seconds);
+    return n;
+}
 struct Socket {int fd{-1};~Socket(){if(fd>=0)::close(fd);}};
 struct Tls {
     SSL_CTX* ctx{};SSL* ssl{};
@@ -300,6 +370,52 @@ private:
     std::mutex mutex_;
     std::vector<CURL*> idle_;
 };
+HttpResponse https_request(const HttpRequest& request){
+    if(request.method!="GET" && request.method!="POST" && request.method!="PUT" && request.method!="DELETE")
+        throw std::invalid_argument("unsupported HTTPS method");
+    if(request.host.empty() || request.path.empty() || request.path[0]!='/' || request.body.size()>16384)
+        throw std::invalid_argument("invalid HTTPS request");
+    static std::once_flag global;
+    std::call_once(global,[]{if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK)throw std::runtime_error("curl init failed");});
+    static CurlPool pool;
+    std::unique_ptr<CURL,std::function<void(CURL*)>> handle(pool.take(),[](CURL* h){pool.give(h);});
+    CURL* curl=handle.get();if(!curl)throw std::runtime_error("curl init failed");
+    std::string url="https://"+request.host+request.path;
+    HttpResponse response;
+    curl_easy_setopt(curl,CURLOPT_URL,url.c_str());
+    curl_easy_setopt(curl,CURLOPT_WRITEFUNCTION,append_curl);
+    curl_easy_setopt(curl,CURLOPT_WRITEDATA,&response.body);
+    curl_easy_setopt(curl,CURLOPT_HEADERFUNCTION,read_curl_header);
+    curl_easy_setopt(curl,CURLOPT_HEADERDATA,&response);
+    curl_easy_setopt(curl,CURLOPT_TIMEOUT,10L);
+    curl_easy_setopt(curl,CURLOPT_NOSIGNAL,1L);
+    curl_easy_setopt(curl,CURLOPT_FOLLOWLOCATION,0L);
+    curl_easy_setopt(curl,CURLOPT_SSL_VERIFYPEER,1L);
+    curl_easy_setopt(curl,CURLOPT_SSL_VERIFYHOST,2L);
+    if(request.method=="POST")curl_easy_setopt(curl,CURLOPT_POST,1L);
+    else if(request.method!="GET")curl_easy_setopt(curl,CURLOPT_CUSTOMREQUEST,request.method.c_str());
+    if(!request.body.empty()){
+        curl_easy_setopt(curl,CURLOPT_POSTFIELDS,request.body.data());
+        curl_easy_setopt(curl,CURLOPT_POSTFIELDSIZE,static_cast<long>(request.body.size()));
+    }
+    curl_slist* headers=nullptr;
+    for(const auto& [name,value]:request.headers){
+        if(name.empty() || name.find(':')!=std::string::npos ||
+           std::any_of(name.begin(),name.end(),[](unsigned char c){return c<0x21 || c>0x7e;}) ||
+           std::any_of(value.begin(),value.end(),[](unsigned char c){return c<0x20 || c>0x7e;})){
+            curl_slist_free_all(headers);throw std::invalid_argument("invalid HTTPS header");
+        }
+        auto* next=curl_slist_append(headers,(name+": "+value).c_str());
+        if(!next){curl_slist_free_all(headers);throw std::runtime_error("HTTPS header allocation failed");}
+        headers=next;
+    }
+    std::unique_ptr<curl_slist,decltype(&curl_slist_free_all)> owned(headers,curl_slist_free_all);
+    if(headers)curl_easy_setopt(curl,CURLOPT_HTTPHEADER,headers);
+    const auto result=curl_easy_perform(curl);long status=0;curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);
+    if(result!=CURLE_OK)throw std::runtime_error("HTTPS request failed");
+    response.status=static_cast<int>(status);
+    return response;
+}
 std::string https_get(std::string_view host,std::string_view path){
     static std::once_flag global;
     std::call_once(global,[]{if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK)throw std::runtime_error("curl init failed");});
@@ -376,6 +492,7 @@ void websocket_read(std::string_view host,std::string_view path,std::stop_token 
     const auto value=response.substr(value_begin,response.find("\r\n",value_begin)-value_begin);
     if(value!=std::string(reinterpret_cast<char*>(expected.data()),28))
         throw std::runtime_error("WebSocket accept mismatch");
+    if(options.on_connected)options.on_connected();
     setsockopt(sock.fd,SOL_SOCKET,SO_RCVTIMEO,&idle_timeout,sizeof(idle_timeout));
     Heartbeat heartbeat(options,stats);
     auto idle=[&]{

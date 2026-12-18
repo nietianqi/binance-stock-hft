@@ -17,7 +17,7 @@ struct InstrumentRules {
     std::int64_t market_step_atoms{0}, market_min_qty_atoms{0}, market_max_qty_atoms{0};
     std::int64_t percent_up_atoms{0}, percent_down_atoms{0};
     std::int64_t max_num_orders{0};
-    bool limit_order{false}, post_only_gtx{false}, ioc{false};
+    bool limit_order{false}, market_order{false}, post_only_gtx{false}, ioc{false};
     std::string position_control_side;
     std::vector<std::string> unknown_filters;
 

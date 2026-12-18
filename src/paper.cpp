@@ -69,7 +69,8 @@ bool PaperBroker::exposed(const PaperOrder& o) noexcept {
            o.state==PaperState::CancelPending;
 }
 bool PaperBroker::live(const PaperOrder& o) const noexcept {
-    return o.acknowledged && (o.state==PaperState::Open || o.state==PaperState::CancelPending);
+    return o.arrived && (o.state==PaperState::PendingAck || o.state==PaperState::Open ||
+                         o.state==PaperState::CancelPending);
 }
 // The public book does not reveal MBO queue position. This is an initial estimate,
 // and only models that advance on shrinking levels later reduce it.
@@ -82,20 +83,39 @@ std::int64_t PaperBroker::queue_cap(const PaperOrder& o,const MarketEngine& mark
 }
 void PaperBroker::fill(PaperOrder& o,std::int64_t steps,std::int64_t now,std::int64_t event_ns,FillType type) {
     if(steps<=0)return;
+    const auto previous=position_steps_;
+    const auto signed_steps=o.side==PaperSide::Buy?steps:-steps;
+    if(o.reduce_only){
+        if(previous==0 || (previous>0 && signed_steps>0) || (previous<0 && signed_steps<0)){
+            o.state=PaperState::Canceled;return;
+        }
+        steps=std::min(steps,previous>0?previous:-previous);
+    }
     o.filled_steps+=steps;
     if(total_fill_steps_>std::numeric_limits<std::int64_t>::max()-steps)
         total_fill_steps_=std::numeric_limits<std::int64_t>::max();
     else total_fill_steps_+=steps;
-    position_steps_+=o.side==PaperSide::Buy?steps:-steps;
+    const auto change=o.side==PaperSide::Buy?steps:-steps;
+    position_steps_+=change;
+    if(previous==0 || (previous>0)==(change>0))
+        position_entry_ticks_=(position_entry_ticks_*static_cast<double>(std::abs(previous))+
+                               static_cast<double>(o.price_ticks)*static_cast<double>(steps))/
+                              static_cast<double>(std::abs(position_steps_));
+    else if(position_steps_==0)position_entry_ticks_=0;
+    else if((previous>0)!=(position_steps_>0))position_entry_ticks_=static_cast<double>(o.price_ticks);
     fills_.push_back({o.id,o.side,type,now,event_ns>0?event_ns:now,o.price_ticks,steps});
     if(o.filled_steps==o.quantity_steps)o.state=PaperState::Filled;
+    else if(o.reduce_only && position_steps_==0)o.state=PaperState::Canceled;
 }
 std::uint64_t PaperBroker::submit(PaperSide side,std::int64_t price,std::int64_t qty,
-                                  const MarketEngine& market,std::int64_t now) {
+                                  const MarketEngine& market,std::int64_t now,bool reduce_only) {
     const auto health=market.health(now);
     if(health.state!=RunState::Ready)
         throw std::runtime_error("paper order blocked by market health: "+health.reason);
     if(qty<=0 || qty>limits_.max_order_steps)throw std::invalid_argument("paper quantity outside limits");
+    if(reduce_only && (position_steps_==0 || qty>(position_steps_>0?position_steps_:-position_steps_) ||
+       (position_steps_>0?side!=PaperSide::Sell:side!=PaperSide::Buy)))
+        throw std::runtime_error("reduce-only order must decrease known position");
     if(crosses(side,price,market))throw std::invalid_argument("post-only quote would cross");
     if(orders_.size()>=limits_.max_history)throw std::runtime_error("paper order history full");
     std::size_t open=0;
@@ -118,13 +138,45 @@ std::uint64_t PaperBroker::submit(PaperSide side,std::int64_t price,std::int64_t
        position_steps_-pending_sells< -limits_.max_abs_position_steps)
         throw std::runtime_error("paper worst-case position limit");
     PaperOrder o;
-    o.side=side;o.price_ticks=price;o.quantity_steps=qty;o.submit_ns=now;
+    o.side=side;o.price_ticks=price;o.quantity_steps=qty;o.submit_ns=now;o.reduce_only=reduce_only;
     o.queue_ahead_steps=o.queue_at_submit_steps=queue_cap(o,market);
+    o.displayed_at_submit_steps=displayed(side,price,market);
+    o.microprice_bps_at_submit=health.features.microprice_offset_bps;
+    o.obi_l1_at_submit=health.features.obi[0];
+    o.ofi_250ms_at_submit_steps=health.features.ofi_steps[1];
     o.arrival_ns=due(now,limits_.ack_latency_ns/2);
     o.ack_due_ns=due(now,limits_.ack_latency_ns);
     o.id=next_id_++;
     orders_.push_back(o);
     exposed_.push_back(orders_.size()-1);
+    return o.id;
+}
+std::uint64_t PaperBroker::flatten(const MarketEngine& market,std::int64_t now){
+    if(market.health(now).state!=RunState::Ready)throw std::runtime_error("flatten blocked by market health");
+    if(position_steps_==0)throw std::runtime_error("nothing to flatten");
+    if(!exposed_.empty())throw std::runtime_error("flatten blocked by in-flight orders");
+    if(orders_.size()>=limits_.max_history)throw std::runtime_error("paper order history full");
+    const auto& rules=market.rules();
+    if(!rules.market_order || !rules.unknown_filters.empty())
+        throw std::runtime_error("MARKET order capability unavailable");
+    const auto side=position_steps_>0?PaperSide::Sell:PaperSide::Buy;
+    const auto qty=position_steps_>0?position_steps_:-position_steps_;
+    const auto& top=market.top();
+    const auto price=side==PaperSide::Sell?top.bid_ticks:top.ask_ticks;
+    const auto shown=side==PaperSide::Sell?top.bid_steps:top.ask_steps;
+    if(!top.valid() || price<=0 || shown<qty)
+        throw std::runtime_error("insufficient displayed top liquidity for paper flatten");
+    const auto qty_atoms=market.grid().qty_atoms(qty);
+    if((rules.market_step_atoms>0 && qty_atoms%rules.market_step_atoms!=0) ||
+       (rules.market_min_qty_atoms>0 && qty_atoms<rules.market_min_qty_atoms) ||
+       (rules.market_max_qty_atoms>0 && qty_atoms>rules.market_max_qty_atoms))
+        throw std::runtime_error("paper flatten violates MARKET_LOT_SIZE");
+    PaperOrder o;
+    o.id=next_id_++;o.side=side;o.price_ticks=price;o.quantity_steps=qty;
+    o.submit_ns=o.arrival_ns=o.ack_due_ns=now;o.arrived=o.acknowledged=o.reduce_only=true;
+    o.state=PaperState::Open;
+    orders_.push_back(o);
+    fill(orders_.back(),qty,now,now,FillType::Taker);
     return o.id;
 }
 const PaperOrder* PaperBroker::active(PaperSide side) const noexcept {
@@ -158,25 +210,35 @@ void PaperBroker::advance(std::int64_t now,const MarketEngine& market) {
     if(now<=0)throw std::invalid_argument("invalid paper clock");
     for(const auto i:exposed_) {
         auto& o=orders_[i];
-        if(!o.acknowledged && now>=o.ack_due_ns){
-            // Only exchange-side checks decide the ACK; stale local data does not reject.
+        if(!o.arrived && now>=o.arrival_ns){
+            // The exchange decides GTX at arrival, using the preceding known book.
+            // The ACK only tells the local strategy about that decision later.
+            o.arrived=true;
             if(market.book().state()==DataState::Synced){
                 if(crosses(o.side,o.price_ticks,market)){
-                    o.state=PaperState::Rejected;o.reject_reason="GTX post-only would cross at ACK";continue;
+                    o.state=PaperState::Rejected;o.reject_reason="GTX post-only would cross at arrival";
+                    continue;
                 }
                 if(limits_.queue.advance_on_book_shrink)
                     o.queue_ahead_steps=std::min(o.queue_ahead_steps,queue_cap(o,market));
-            }else o.ack_book_unknown=true;
+            }else o.arrival_book_unknown=true;
             if(market.mark_price().mark_atoms>0){
                 auto percent=market.rules().check_percent_price(o.side==PaperSide::Buy,o.price_ticks,
                                                                 market.mark_price().mark_atoms);
-                if(!percent.empty()){o.state=PaperState::Rejected;o.reject_reason=std::move(percent);continue;}
+                if(!percent.empty()){
+                    o.state=PaperState::Rejected;o.reject_reason=std::move(percent);continue;
+                }
             }
+        }
+        if(!o.acknowledged && now>=o.ack_due_ns){
+            o.ack_book_unknown=o.arrival_book_unknown;
             o.acknowledged=true;o.queue_at_ack_steps=o.queue_ahead_steps;
             if(o.state==PaperState::PendingAck)o.state=PaperState::Open;
         }
-        if(o.state==PaperState::CancelPending && now>=o.cancel_due_ns)
+        if(o.state==PaperState::CancelPending && now>=o.cancel_due_ns){
             o.state=PaperState::Canceled;
+            canceled_by_due_.emplace(o.cancel_due_ns,i);
+        }
     }
     prune();
 }
@@ -187,7 +249,7 @@ void PaperBroker::on_book(const MarketEngine& market,std::int64_t now,std::int64
         auto& o=orders_[i];
         if(limits_.queue.advance_on_book_shrink)
             o.queue_ahead_steps=std::min(o.queue_ahead_steps,queue_cap(o,market));
-        const bool after_arrival=event_ns>0?event_ns>=o.arrival_ns:now>=o.ack_due_ns;
+        const bool after_arrival=event_ns>0?event_ns>=o.arrival_ns:now>=o.arrival_ns;
         if(!live(o) || !after_arrival || !limits_.queue.fill_on_book_cross)continue;
         // Credit only crossing quantity not seen before, so a quote resting across
         // several book updates fills once.
@@ -203,31 +265,41 @@ void PaperBroker::on_trade(const AggTrade& trade,const MarketEngine& market) {
     advance(trade.receive_mono_ns,market);
     if(trade.id==0 || trade.id<=last_trade_id_ || trade.qty_steps<=0 || trade.price_ticks<=0)return;
     last_trade_id_=trade.id;
-    for(const auto i:exposed_) {
-        auto& o=orders_[i];
+    const auto event_ns=trade.event_mono_ns>0?trade.event_mono_ns:trade.receive_mono_ns;
+    const auto match=[&](PaperOrder& o){
         // aggTrade arrives ~150ms after the trade; with the trade time aligned to the local
         // clock, only trades executed after our order reached the exchange can touch it.
-        const bool after_arrival=trade.event_mono_ns>0?trade.event_mono_ns>=o.arrival_ns
-                                                       :trade.receive_mono_ns>=o.ack_due_ns;
-        if(!live(o) || !after_arrival)continue;
+        if(!o.arrived || o.state==PaperState::Rejected || event_ns<o.arrival_ns ||
+           (o.cancel_due_ns>0 && event_ns>=o.cancel_due_ns) ||
+           o.filled_steps==o.quantity_steps)return false;
+        if(!live(o) && o.state!=PaperState::Canceled)return false;
         // A resting bid is hit by sell aggressors (buyer is maker) and vice versa.
         const bool buy=o.side==PaperSide::Buy;
-        if(buy!=trade.buyer_is_maker)continue;
+        if(buy!=trade.buyer_is_maker)return false;
         const auto remaining=o.quantity_steps-o.filled_steps;
         // Price priority: a print beyond our limit means our whole level traded first.
         if(buy?trade.price_ticks<o.price_ticks:trade.price_ticks>o.price_ticks){
             o.trade_through=true;o.queue_ahead_steps=0;
+            if(o.state==PaperState::Canceled)++late_fills_;
             fill(o,remaining,trade.receive_mono_ns,trade.event_mono_ns,FillType::Through);
-            break;
+            return true;
         }
-        if(trade.price_ticks!=o.price_ticks)continue;
+        if(trade.price_ticks!=o.price_ticks)return false;
         const auto traded=limits_.queue.consume_normal_qty?trade.normal_qty_steps:trade.qty_steps;
         const auto consumed=std::min(o.queue_ahead_steps,traded);
         o.queue_ahead_steps-=consumed;
-        fill(o,std::min(remaining,traded-consumed),trade.receive_mono_ns,trade.event_mono_ns,FillType::Queue);
+        const auto filled=std::min(remaining,traded-consumed);
+        if(filled>0 && o.state==PaperState::Canceled)++late_fills_;
+        fill(o,filled,trade.receive_mono_ns,trade.event_mono_ns,FillType::Queue);
         // With one order per side, a trade cannot be allocated twice.
-        break;
-    }
+        return true;
+    };
+    // Canceled intervals are indexed by their effective exchange time. Normal trade
+    // processing stays O(active orders); only genuinely late prints inspect old orders.
+    bool consumed=false;
+    for(const auto i:exposed_)if(match(orders_[i])){consumed=true;break;}
+    if(!consumed)for(auto it=canceled_by_due_.upper_bound(event_ns);it!=canceled_by_due_.end();++it)
+        if(match(orders_[it->second]))break;
     prune();
 }
 std::string_view paper_state_name(PaperState s) noexcept {
@@ -246,6 +318,7 @@ std::string_view fill_type_name(FillType t) noexcept {
     case FillType::Queue:return "queue";
     case FillType::Through:return "through";
     case FillType::Cross:return "cross";
+    case FillType::Taker:return "taker";
     }
     return "unknown";
 }

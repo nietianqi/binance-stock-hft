@@ -41,6 +41,8 @@ struct CaptureConfig {
     std::chrono::milliseconds bootstrap_timeout{30'000};
     WebSocketOptions websocket;
     EngineConfig engine;
+    // Runs on the market core thread after each accepted frame. Must return promptly.
+    std::function<void(const MarketEngine&,std::int64_t)> on_market;
 };
 // Reasons recorded in Control records, in CaptureReport::reconnects_by_reason order.
 inline constexpr std::array<std::string_view,6> kReconnectReasons{

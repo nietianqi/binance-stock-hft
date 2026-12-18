@@ -286,6 +286,7 @@ void Session::consume(RawFrame& f){
     report_.record_cost.observe(mono_now()-processed);
     ++report_.frames;
     if(failed_frame)std::rethrow_exception(failed_frame);
+    if(config_.on_market)config_.on_market(*engine_,f.mono);
 }
 void Session::drain_through(std::uint64_t watermark){
     const auto limit=steady_clock::now()+seconds(3);

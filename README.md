@@ -4,8 +4,14 @@
 `F:/kabu_maker_taker_c` 的订单状态与风险边界、`F:/USX-Binance` 的币安规则校验与故障处理模式。
 行情和交易产品限定为 Binance USDⓈ-M `TRADIFI_PERPETUAL`；不使用 IBKR 行情。
 
-**当前可运行范围：公开行情采集、确定性回放、单笔报价的纸面成交诊断、基线策略的批量纸面回测与信号研究。**
-代码没有 API Key、私有账户连接或真实发单方法，不能作为实盘交易程序使用。策略规格、评估口径与当前证据见 [docs/STRATEGY.md](docs/STRATEGY.md)；Codex 与 Claude 的审查和实施记录见 [CODEX_CLAUDE.md](CODEX_CLAUDE.md)。
+**当前可运行范围：公开行情采集、确定性回放、纸面回测，以及 Binance USDⓈ-M 股票合约多标的实盘下单。**
+`bem_live` 已接入私有账户/成交对账、开仓和平仓均使用 Maker GTX 下单、手续费后的至少 2 bps 净盈利限价减仓，以及持久亏损锁存。实盘策略的正净收益尚未经样本外证明。运行与风险记录见 [CODEX_CLAUDE.md](CODEX_CLAUDE.md)，策略规格见 [docs/STRATEGY.md](docs/STRATEGY.md)。
+
+实盘同一时刻只保留一笔在途订单；有持仓时优先管理其减仓单，平仓后可再次开仓。每侧每分钟最多 6 笔开仓单按交易所确认的真实发单计数，未实际提交的策略意图不占用额度。
+白名单为 NVDAUSDT、CRCLUSDT、RKLBUSDT、CRWVUSDT；每个标的独立采集行情、管理订单与持仓，因此 NVDA 有持仓时其他标的仍可开仓。每个标的最多尝试新开仓 2 次/分钟，额度互不占用。所有标的共用账户损益账本和总名义金额上限；每次新开仓前重新核对全账户挂单与持仓。GTX 卖单须高于买一价、买单须低于卖一价；当 2 bps 目标价会吃单时，挂在最接近目标的 Maker 合法价，实际限价利润可能高于 2 bps。
+
+实盘启动：在本机已配置轮换后的密钥时，运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_live.ps1 -Seconds 21600`。状态和错误在 `state/logs/`（Git 忽略），PID 在 `state/live.pid`；运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop_live.ps1` 请求停止新开仓。若仍有持仓，程序保留盈利限价减仓单，不会为停止程序而市价卖出。`scripts/check_live_account.ps1` 是只读账户核对。不要手工清空 `state/production.live.json`。
+若程序已停而账户仍有 NVDAUSDT 仓位，先用只读脚本核对仓位和减仓挂单；下次启动会核对并接管符合净盈利门槛的旧挂单，并将旧 GTC 平仓单换为 GTX。`bem_emergency_close.exe` 已禁用市价平仓，以符合只用 Maker 平仓的设置。
 
 ## 已实现
 
@@ -25,7 +31,8 @@
 - `BEM3` 原始事件文件：每条记录带接入序号、单调时钟与 UTC 接收时间，CRC32 覆盖头部与负载；记录类型 1–10 依次为 ExchangeInfo、DepthSnapshot、DepthDelta、BookTicker、AggTrade、MarkPrice、Control、RunInfo、ClockSync、Heartbeat（后者带接入序号）；首条 `RunInfo` 记录 run_id、版本、完整采集配置与引擎阈值，以及配置的 FNV-1a 64 位哈希；连接切换以 `Control` 记录标明原因和代数；录制器空闲时每 200ms 刷写；所有快照尝试都按实际处理位置录制，回放可以逐条复现。读取兼容 `BEM2`；BEM3 接入序号断档、市场帧缺少接入序号、控制帧误用接入序号或切换代数错误都会报错；文件末尾残缺时只回放已完整部分，并以非零状态退出。录制文件若已存在，程序拒绝覆盖。
 - 纸面 Maker 限价单（设计 §8）：同时给出 conservative、optimistic、stress 三个成交估计，成交分为排队（`queue`）、穿价（`through`）、报价交叉（`cross`）三类。订单在 ACK 延迟的一半时到达交易所；ACK 只做交易所侧检查（post-only 穿价、PERCENT_PRICE），不因本地行情陈旧而拒单；行情离开 READY 时由策略撤单，撤单在途仍可成交。成交价越过挂单价的主动成交视为整笔成交。conservative 的初始前方队列估为显示量的 2 倍，只用 `nq`（不含 RPI）消耗，不因显示量减少而前移，也不凭反向报价穿过我方价位推断成交；optimistic 估为 1 倍，用 `q` 消耗，允许前移，并把反向报价穿过我方价位作为假设成交；stress 使用 conservative 的队列，同时计入报价交叉成交，即良性成交最少、逆向成交全部计入，作为准入基线。每侧最多一笔，重复 `aggTrade` ID 不重复计入。三者是估计区间，不是真实成交。
 - 回放、纸面诊断与回测共用 `RecordingPlayer`：统一校验接入序号、连接代际与失效区间，处理时钟样本、心跳存活与交易所时间对齐。
-- 策略与回测：`Strategy` 接口输出带原因的 `OrderIntent`；基线 `TouchQuoter` 在最优价排队，含改价滞回、TTL、健康撤单、microprice/OFI 信号门（进入与退出阈值）和防自成交检查。`bem_backtest` 在三个成交模型上运行它，按成交类型和美股时段输出 100ms/500ms/1s/5s markout、费用与收益、撤单原因，并做信号研究（IC 与分组中间价变化），可输出逐单与逐笔成交 CSV。详见 [docs/STRATEGY.md](docs/STRATEGY.md)。
+- 策略与回测：`Strategy` 接口输出带原因的 `OrderIntent`；基线 `TouchQuoter` 在最优价排队，含库存 reduce-only 退出、纸面超时/止损、发单限频、改价滞回、TTL、健康撤单和 microprice/OFI 信号门。`bem_backtest` 在四格成交模型上运行它，按成交类型和美股时段输出 100ms/500ms/1s/5s markout、费用与收益、撤单原因，并做固定网格信号研究，可输出逐单与逐笔成交 CSV。详见 [docs/STRATEGY.md](docs/STRATEGY.md)。
+- `LiveRiskLimits` 解析 `configs/production.risk.json`，并由 `bem_live` 在每次下单前核对账户模式、白名单、实际费率、私有账户状态、精确名义金额和持久亏损阈值。
 - 固定容量延迟直方图（1µs 到 1ms、100µs 到 11ms、1ms 到约 1s），分别记录入队等待、录制入队、解析与盘口处理、快照桥接及心跳往返；进度由独立线程输出，不占用核心线程。
 
 ## 构建
@@ -48,6 +55,10 @@ ctest --test-dir build --output-on-failure
 
 ## 使用
 
+本机密钥位置是 `configs/secrets.production.local.json`，其字段为 `BINANCE_API_KEY` 和 `BINANCE_API_SECRET`。文件由用户在本机填写轮换后的新密钥，已由 `.gitignore` 排除；不要把值放进命令行或日志。`bem_live` 会读取该文件，但只有显式运行实盘启动命令才会发送真实订单。若密钥曾出现在聊天或其他共享渠道，请先在 Binance 撤销并新建。
+
+Windows 可运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\check_live_account.ps1` 做一次只读账户预检。该脚本会读取上述本地文件或两个环境变量，向 Binance USDⓈ-M 发送签名 GET，输出账户模式、现有仓位、挂单和实际费率；不会下单、改杠杆、改保证金或打印密钥。此预检不是实盘交易启动命令。
+
 以下程序均不发送真实订单。以交易所 `exchangeInfo` 当前存在且账户可交易的标的为准；示例 `NVDAUSDT` 不保证长期可用。
 
 ```powershell
@@ -65,7 +76,9 @@ ctest --test-dir build --output-on-failure
 
 `bem_replay`、`bem_paper`、`bem_backtest` 默认使用录制 `RunInfo` 中的引擎阈值（旧录制没有时用程序默认值，并在输出的 `engine_config source=` 中注明），可用 `--liveness-ms=N`、`--depth-lag-ms=N`、`--stabilize-ms=N` 覆盖。
 
-`bem_backtest` 接受多份录制（订单与持仓不跨文件），主要选项：`--side=both|buy|sell`、`--qty=1`、`--max-position=`、`--gate=none|microprice|ofi`、`--gate-entry=`、`--gate-exit=`、`--ofi-window=0-3`、`--requote-ticks=1`、`--min-age-ms=200`、`--ttl-ms=60000`、`--ack-ms=20`、`--cancel-ms=20`、`--fee-bps=0`、`--study-ms=100`（0 关闭信号研究）、`--csv=前缀`。输出口径见 [docs/STRATEGY.md](docs/STRATEGY.md) §5。
+`bem_backtest` 接受多份录制（订单与持仓不跨文件），主要选项：`--side=both|buy|sell`、`--qty=0.25`、`--max-position=`、`--gate=none|microprice|ofi`、`--gate-entry=`、`--gate-exit=`、`--ofi-window=0-3`、`--requote-ticks=1`、`--min-age-ms=200`、`--ttl-ms=60000`、`--max-new-orders-per-minute=6`、`--hold-ms=60000`、`--stop-ticks=2`、`--ack-ms=20`、`--cancel-ms=20`、`--fee-bps=`、`--taker-fee-bps=`、`--study-ms=100`（0 关闭信号研究）、`--csv=前缀`。默认费用为零，只适合情景演示；完整口径见 [docs/STRATEGY.md](docs/STRATEGY.md) §5。
+
+当前回测按 1×/2× 队列和是否计入报价交叉形成四个模型，并隔离因晚到成交而产生的不可比较路径。任何 `net_quote` 都是基于所给费用及纸面成交假设的研究结果。[实盘风险规格](configs/production.risk.json)已接入 `bem_live`，但纸面收益不能代表实盘收益。
 
 `bem_replay` 的 `book=SYNCED` 表示最后一代的原始 diff depth 序列完整，`reconnects` 显示切换次数；`depth_resyncs` 与 `skipped_invalid_frames` 标出曾失效的区间，出现时返回 3。录制含 `ClockSync` 时，回放同样输出时钟偏差与各流消息年龄；`heartbeat_records` 为心跳回复记录数，`top_from_ticker` 表示最后时刻的最优价是否来自 bookTicker。`signal_at_last_frame` 是最后一条记录时的健康状态；录制的订单簿序列完整与否以 `book=` 和退出码为准。录制文件是小端格式，当前面向同平台架构回放。
 
@@ -93,12 +106,8 @@ ctest --test-dir build --output-on-failure
 
 纸面模型的 ACK 按本机时钟到期，到期时使用前一帧盘口；成交与报价交叉按交易所时间与订单估计到达时间比较（没有时钟样本时用“收包时间 − 推送延迟”近似）。到达时间只是“提交 + ACK 延迟的一半”的估计；穿价成交仍可能被错误归因，报价交叉只是假设，排队成交估计也可能偏离真实结果。
 
-## 生产前仍需实现
+## 已知限制与下一步
 
-1. 私有用户流、账户快照与仓位/费用对账；订单状态机、持久化订单意图 WAL、UNKNOWN 结果按同一 client ID 查询恢复。
-2. 真实账户费率、保证金与名义敞口风控、撤单/减仓政策、共享限频、时钟与磁盘余量门禁。
-3. 按 [docs/STRATEGY.md](docs/STRATEGY.md) §7 的门槛，在多日、分时段的录制上做样本外验证；成交概率与逆向选择的校准、funding 后收益归因；实时纸面程序把决策意图写回录制（设计 §12）。
-4. 在目标环境完成 7 天连续采集。恢复路径已由 `bem_capture_tests` 的脚本化故障确定性覆盖，但真实网络中断、交易所限频（429/418）与目标机上的长期重连表现仍需实测；录制目前是单个文件，长期采集宜按时段分段。
-5. Linux 目标机上的编译与长时间采集、磁盘故障注入、全链路 p50/p99/p99.9 测量。
-
-只有完成这些步骤，才应单独设计带明确写入开关的实盘执行适配器。当前公开行情适配器不含任何交易写入接口。
+1. 已有签名下单、私有用户流、账户/费用对账、持久订单意图及同一 client ID 的终态恢复；交易所故障、断网或滑点仍可能使最终亏损越过配置的检测阈值，不能把软件硬停解释为保本保证。
+2. 按 [docs/STRATEGY.md](docs/STRATEGY.md) §7 在多日、分时段录制上做样本外验证，校准真实成交概率、逆向选择、funding 后收益；当前用户授权在正净收益尚未证明时小额试运行。
+3. 持续记录真实私有 ACK、成交、撤单的延迟与 429/418 情况；验证更长时间的网络重连、磁盘故障、目标 Linux 主机资源占用及 7 天连续采集。

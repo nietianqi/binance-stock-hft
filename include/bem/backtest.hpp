@@ -13,8 +13,11 @@
 namespace bem {
 inline constexpr std::array<std::int64_t,4> kMarkoutHorizonsNs{100'000'000,500'000'000,1'000'000'000,5'000'000'000};
 inline constexpr std::array<std::string_view,4> kMarkoutNames{"100ms","500ms","1s","5s"};
-inline constexpr std::array<std::string_view,3> kFillModels{"conservative","optimistic","stress"};
-inline constexpr std::array<QueueModel,3> kFillModelQueues{kConservativeQueue,kOptimisticQueue,kStressQueue};
+inline constexpr std::array<std::size_t,2> kMidMoveHorizons{1,5};
+inline constexpr std::array<std::string_view,4> kFillModels{
+    "conservative","optimistic_no_cross","optimistic","stress"};
+inline constexpr std::array<QueueModel,4> kFillModelQueues{
+    kConservativeQueue,{1000,false,true,false},kOptimisticQueue,kStressQueue};
 inline constexpr std::array<std::string_view,8> kStudySignals{"microprice_bps","obi_l1","ofi_100ms","ofi_250ms",
                                                               "ofi_500ms","ofi_1s","trade_imb_250ms","trade_imb_1s"};
 struct BacktestConfig {
@@ -25,6 +28,7 @@ struct BacktestConfig {
     std::string qty,max_position;
     std::int64_t ack_latency_ns{20'000'000},cancel_latency_ns{20'000'000};
     double fee_bps{0.0};                   // per fill, bps of notional; negative for a rebate
+    double taker_fee_bps{0.0};             // emergency exits; supply the actual account fee
     std::int64_t study_grid_ns{100'000'000}; // signal study sampling interval; 0 disables it
     RecordingPlayer::Adjust adjust_engine; // override the recorded engine budgets
 };
@@ -33,11 +37,12 @@ struct BacktestConfig {
 // and mid times are on the exchange timeline (local clock). NaN when the recording ends
 // first or the book is unknown at that time (an invalid interval or reconnect).
 struct FillStats {
-    std::array<std::uint64_t,3> fills{};  // by FillType
-    std::array<std::int64_t,3> qty{};
+    std::array<std::uint64_t,4> fills{};  // by FillType
+    std::array<std::int64_t,4> qty{};
     // Quantity-weighted markout sums and the quantity that had one, by FillType x horizon.
-    std::array<std::array<double,4>,3> markout_sum{};
-    std::array<std::array<std::int64_t,4>,3> markout_qty{};
+    std::array<std::array<double,4>,4> markout_sum{};
+    std::array<std::array<std::int64_t,4>,4> markout_qty{};
+    std::array<double,4> marked_fee_ticks{};
     double notional_ticks{0},fee_ticks{0}; // price ticks x quantity steps
     void add(const PaperFill& fill,const std::array<double,4>& markout_ticks,double fee_ticks) noexcept;
     [[nodiscard]] std::uint64_t total_fills() const noexcept;
@@ -46,6 +51,7 @@ struct FillStats {
     [[nodiscard]] double average_markout(std::size_t horizon) const noexcept; // all fill types
     [[nodiscard]] double average_price() const noexcept;                        // ticks
     [[nodiscard]] double average_fee() const noexcept;                          // ticks per unit
+    [[nodiscard]] double marked_edge_ticks(std::size_t horizon) const noexcept;
 };
 struct ModelSummary {
     std::string_view model;
@@ -53,6 +59,9 @@ struct ModelSummary {
     FillStats all;
     std::map<std::string_view,FillStats> sessions;            // by us_equity_session of the fill
     double pnl_ticks{0};                   // fills marked at each recording's last mid, before fees
+    double realized_pnl_ticks{0},unrealized_pnl_ticks{0};
+    double liquidation_cost_ticks{0},terminal_taker_fee_ticks{0};
+    std::uint64_t open_exposure_recordings{0};
     std::map<std::string_view,std::uint64_t> cancel_requests; // by strategy reason
     std::map<std::string,std::uint64_t> submit_refusals;      // intents the broker refused, by reason
 };
@@ -79,25 +88,33 @@ struct BacktestFill {
     std::size_t recording{0};
     PaperFill fill;
     std::array<double,4> markout_ticks{};
+    std::array<double,2> mid_move_markout_ticks{};
     double fee_ticks{0};
+    bool comparable{true}; // false when the recording crossed an unknown-data interval
 };
 struct BacktestOrder {
     std::string_view model,session;  // session of the submit time
     std::size_t recording{0};
     PaperOrder order;
     std::string_view cancel_reason;  // the strategy's reason for its cancel request, if any
+    bool comparable{true};
 };
 struct BacktestRecording {
     std::string path;
     PlayerSummary summary;
     Grid grid;
-    std::uint64_t events{0},bbo_mismatches{0};
+    std::uint64_t events{0},bbo_mismatches{0},flow_overflows{0};
+    std::int64_t first_event_ns{0},last_event_ns{0};
+    bool exposure_unknown{false};
+    std::array<std::uint64_t,4> late_fills_by_model{};
+    std::array<bool,4> model_comparable{true,true,true,true};
+    std::array<std::int64_t,4> ending_position_steps{};
     // Complete, with no invalid interval and no BBO mismatch.
     [[nodiscard]] bool clean() const noexcept;
 };
 struct BacktestReport {
     std::vector<BacktestRecording> recordings;
-    std::array<ModelSummary,3> models;     // kFillModels order
+    std::array<ModelSummary,4> models;     // kFillModels order
     SignalStudy study;
     std::vector<BacktestOrder> orders;
     std::vector<BacktestFill> fills;

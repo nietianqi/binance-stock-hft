@@ -171,7 +171,8 @@ void test_quoter(){
     check(out.size()==2 && has(A::Place,S::Buy,"join") && has(A::Place,S::Sell,"join") &&
           out[0].price_ticks==18000 && out[1].price_ticks==18002 && out[0].qty_steps==100,"joins both touches");
     decide(q,1'200'000'000,100);
-    check(out.size()==1 && has(A::Place,S::Sell,"join"),"no buy at the position limit");
+    check(out.size()==1 && has(A::Place,S::Sell,"exit") && out.front().reduce_only,
+          "inventory permits only a reduce-only exit");
     bem::PaperOrder buy;buy.id=7;buy.side=S::Buy;buy.state=bem::PaperState::Open;buy.price_ticks=17999;
     buy.quantity_steps=100;buy.submit_ns=1'100'000'000;
     orders={buy};
@@ -229,7 +230,73 @@ void test_quoter(){
     bem::TouchQuoter ofi({.gate=bem::TouchQuoterConfig::Gate::Ofi,.ofi_window=3});
     decide(ofi,1'200'000'000,0);
     const auto flow=m->health(1'200'000'000).features.ofi_steps[3];
-    check(has(A::Place,S::Buy,"join")==(flow>=0) && has(A::Place,S::Sell,"join")==(flow<=0),"OFI gate follows the sign");
+    check(has(A::Place,S::Buy,"join")==(flow>0) && has(A::Place,S::Sell,"join")==(flow<0),
+          "OFI gate requires a strictly directional signal");
+    bem::TouchQuoter limited({.max_new_orders_per_minute_per_side=1});
+    orders.clear();decide(limited,1'200'000'000,0);
+    check(out.size()==2,"first quote pair passes the rate limit");
+    decide(limited,1'300'000'000,0);
+    check(out.empty(),"second quote pair is throttled within a minute");
+    bem::TouchQuoter live_managed({.max_new_orders_per_minute_per_side=1,
+                                   .live_managed_opening_orders=true});
+    decide(live_managed,1'200'000'000,0);
+    check(out.size()==1 && out[0].side==S::Buy,
+          "live mode requests one opening order at a time");
+    decide(live_managed,1'300'000'000,0);
+    check(out.size()==1 && out[0].side==S::Buy,
+          "unsubmitted live intents do not exhaust the order rate limit");
+    bem::TouchQuoter emergency({.max_hold_ns=100'000'000,.stop_ticks=100});
+    out.clear();auto health=m->health(1'200'000'000);
+    emergency.on_market({*m,health,1'200'000'000,100,{},18000},out);
+    check(out.size()==1 && out[0].reason=="exit" && out[0].reduce_only,
+          "inventory closes independent of entry signal");
+    out.clear();health=m->health(1'310'000'000);
+    emergency.on_market({*m,health,1'310'000'000,100,{},18000},out);
+    check(out.size()==1 && out[0].action==A::Flatten && out[0].reason=="hold_timeout",
+          "hold timeout requests a taker emergency exit");
+    bem::TouchQuoter stop({.stop_ticks=2});
+    out.clear();health=m->health(1'200'000'000);
+    stop.on_market({*m,health,1'200'000'000,100,{},18002},out);
+    check(out.size()==1 && out[0].action==A::Flatten && out[0].reason=="hard_stop",
+          "adverse bid move triggers the hard stop");
+    check(bem::net_profit_exit_ticks(22'547'000'000LL,1'000'000,0,0,2,true)==22552,
+          "long profit exit rounds upward to the exchange tick");
+    check(bem::net_profit_exit_ticks(22'547'000'000LL,1'000'000,0,0,2,false)==22542,
+          "short profit exit rounds downward to the exchange tick");
+    check(bem::net_profit_exit_ticks(22'547'000'000LL,1'000'000,0,40'000,2,true)==22561,
+          "a 4 bps exit fee is included before rounding the profit target");
+    check(bem::net_profit_exit_ticks(22'547'000'000LL,1'000'000,0,0,1,true)==22550,
+          "one bps net long target rounds upward");
+    check(bem::net_profit_exit_ticks(22'547'000'000LL,1'000'000,0,0,1,false)==22544,
+          "one bps net short target rounds downward");
+    check(bem::net_profit_exit_ticks(22'547'000'000LL,1'000'000,0,40'000,1,true)==22559,
+          "one bps target includes a 4 bps taker exit fee");
+    bem::TouchQuoter one_bps_profit({.min_net_exit_bps=1});
+    out.clear();health=m->health(1'200'000'000);
+    one_bps_profit.on_market({*m,health,1'200'000'000,100,{},18002,18'002'000'000LL,0},out);
+    check(out.size()==1 && out[0].action==A::Place && out[0].side==S::Sell &&
+          out[0].price_ticks==18004 && out[0].reduce_only,
+          "live one bps maker exit is placed above entry");
+    bem::TouchQuoter profit({.max_hold_ns=100'000'000,.stop_ticks=2,.min_net_exit_bps=2});
+    out.clear();health=m->health(1'200'000'000);
+    profit.on_market({*m,health,1'200'000'000,100,{},18002,18'002'000'000LL,0},out);
+    check(out.size()==1 && out[0].action==A::Place && out[0].side==S::Sell &&
+          out[0].price_ticks==18006 && out[0].reduce_only,
+          "profit mode immediately quotes a profitable reduce-only exit");
+    out.clear();health=m->health(1'310'000'000);
+    profit.on_market({*m,health,1'310'000'000,100,{},18002,18'002'000'000LL,0},out);
+    check(out.size()==1 && out[0].action==A::Place && out[0].price_ticks==18006,
+          "profit mode never turns hold timeout or adverse bid into a market exit");
+    out.clear();health=m->health(1'320'000'000);
+    profit.on_market({*m,health,1'320'000'000,-100,{},18000,18'000'000'000LL,0},out);
+    check(out.size()==1 && out[0].action==A::Place && out[0].side==S::Buy &&
+          out[0].price_ticks==17996 && out[0].reduce_only,
+          "short profit mode quotes below its net breakeven threshold");
+    out.clear();health=m->health(5'000'000'000);
+    profit.on_market({*m,health,5'000'000'000,100,{},18002,18'002'000'000LL,0},out);
+    check(out.size()==1 && out[0].action==A::Place && out[0].reduce_only &&
+          out[0].price_ticks>=18006,
+          "profit exit remains eligible when the public market feed is stale");
     fails([]{bem::TouchQuoter bad({.qty_steps=0});});
     fails([]{bem::TouchQuoter bad({.qty_steps=200,.max_abs_position_steps=100});});
     fails([]{bem::TouchQuoter bad({.ofi_window=4});});
@@ -262,8 +329,9 @@ std::string depth_json(std::uint64_t id,std::int64_t mono,const char* bids,const
 }
 // Quotes join 180.00/180.02 at 1.1 s. A sell prints through our bid at 1.3 s (executed
 // 1.15 s), the bid drops at 1.4 s, and at 1.5 s bids reach 180.02 while asks move to 180.03.
-std::string write_recording(){
-    const auto path=(std::filesystem::temp_directory_path()/"bem_strategy_test.bem").string();
+std::string write_recording(bool invalid=false){
+    const auto path=(std::filesystem::temp_directory_path()/
+        (invalid?"bem_strategy_invalid_test.bem":"bem_strategy_test.bem")).string();
     std::filesystem::remove(path);
     bem::RecordWriter w(path);
     std::uint64_t seq=0;
@@ -287,6 +355,17 @@ std::string write_recording(){
     for(const std::int64_t mono:{1'600'000'000LL,2'000'000'000LL,2'500'000'000LL,3'000'000'000LL})
         add(bem::RecordKind::Heartbeat,bem::heartbeat_payload("public",1'000'000),mono,true);
     add(bem::RecordKind::Heartbeat,bem::heartbeat_payload("market",1'000'000),3'000'000'000,true);
+    if(invalid){
+        auto broken=depth_json(105,3'100'000'000,"[]","[]");
+        const auto at=broken.find("\"pu\":104");
+        check(at!=std::string::npos,"synthetic gap fixture");
+        broken.replace(at,8,"\"pu\":999");
+        add(bem::RecordKind::DepthDelta,broken,3'100'000'000,true);
+        add(bem::RecordKind::Control,bem::reconnect_control_payload(1,"depth_invalid"),3'200'000'000,false);
+        add(bem::RecordKind::DepthDelta,kDelta1,3'300'000'000,true);
+        add(bem::RecordKind::DepthSnapshot,kSnapshot,3'310'000'000,false);
+        add(bem::RecordKind::MarkPrice,kMark,3'320'000'000,true);
+    }
     w.flush();
     return path;
 }
@@ -306,30 +385,39 @@ void test_player_and_backtest(){
     const auto report=bem::run_backtest({path},"NVDAUSDT",config);
     check(report.exit_code()==0 && report.recordings.size()==1 && report.recordings[0].clean(),"clean backtest");
     const auto& conservative=report.models[0];
-    const auto& stress=report.models[2];
+    const auto& stress=report.models[3];
     const auto through=static_cast<std::size_t>(bem::FillType::Through),cross=static_cast<std::size_t>(bem::FillType::Cross);
     // Buy 1.00 at 180.00 at 1.15 s: mid 180.01 until 1.4 s, 180.005 until 1.5 s, then 180.025.
     check(conservative.all.fills[through]==1 && conservative.all.total_fills()==1,"through fill in the conservative model");
     check(near(conservative.all.average_markout(through,0),1.0) && near(conservative.all.average_markout(through,1),2.5) &&
           near(conservative.all.average_markout(through,2),2.5) && std::isnan(conservative.all.average_markout(through,3)),
           "markouts on the exchange timeline; none past the recording");
-    check(conservative.orders==3 && conservative.filled_orders==1 && conservative.canceled==1 &&
-          conservative.cancel_requests.at("ahead_of_touch")==1,"conservative requotes the sell left behind");
+    check(conservative.orders==4 && conservative.filled_orders==1 && conservative.canceled==2 &&
+          conservative.cancel_requests.at("resize_exit")==1,
+          "a resting opening quote is canceled when inventory requires reduce-only exit");
     check(near(conservative.pnl_ticks,250) && near(conservative.all.fee_ticks,180),"pnl at the last mid and fees");
     check(conservative.sessions.size()==1 && conservative.sessions.count("regular")==1,"fills tagged with the US session");
     // Stress also sells 1.00 at 180.02 when bids reach it at 1.5 s: mid 180.025 afterwards.
     check(stress.all.fills[through]==1 && stress.all.fills[cross]==1 && near(stress.all.average_markout(cross,0),-0.5) &&
           near(stress.all.average_markout(0),0.25),"stress counts the crossing fill");
-    check(stress.orders==4 && stress.filled_orders==2 && near(stress.pnl_ticks,200),"stress re-joins after going flat");
+    check(stress.orders==5 && stress.filled_orders==2 && near(stress.pnl_ticks,200),"stress manages inventory after a cross fill");
     check(stress.submit_refusals.empty() && conservative.submit_refusals.empty(),"no refused intents");
     check(report.study.samples>0 && report.study.stats[0][0].n>0,"signal study sampled");
+    const auto bad_path=write_recording(true);
+    const auto bad=bem::run_backtest({bad_path},"NVDAUSDT",config);
+    check(bad.exit_code()==3 && !bad.recordings[0].clean() && bad.recordings[0].exposure_unknown &&
+          bad.recordings[0].summary.reconnects==1 &&
+          bad.models[0].all.total_fills()==0 && bad.study.samples==0,
+          "invalid data excludes fills and signal study from comparable aggregates");
+    check(!bad.fills.empty() && !bad.fills[0].comparable,
+          "diagnostic rows remain visible but explicitly non-comparable");
     const auto temp=std::filesystem::temp_directory_path();
     const auto first=(temp/"bem_bt_a").string(),second=(temp/"bem_bt_b").string();
     bem::write_backtest_csv(report,first);
     bem::write_backtest_csv(bem::run_backtest({path},"NVDAUSDT",config),second);
     check(slurp(first+"_orders.csv")==slurp(second+"_orders.csv") && slurp(first+"_fills.csv")==slurp(second+"_fills.csv") &&
           slurp(first+"_fills.csv").find("conservative,0,regular,1,buy,through")!=std::string::npos,"deterministic CSV");
-    for(const auto& p:{first+"_orders.csv",first+"_fills.csv",second+"_orders.csv",second+"_fills.csv",path})
+    for(const auto& p:{first+"_orders.csv",first+"_fills.csv",second+"_orders.csv",second+"_fills.csv",path,bad_path})
         std::filesystem::remove(p);
     fails([]{(void)bem::run_backtest({},"NVDAUSDT",{});});
 }

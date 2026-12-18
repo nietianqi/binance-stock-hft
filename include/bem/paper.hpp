@@ -1,6 +1,7 @@
 #pragma once
 #include "bem/engine.hpp"
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -8,7 +9,7 @@
 namespace bem {
 enum class PaperSide { Buy, Sell };
 enum class PaperState { PendingAck, Open, CancelPending, Filled, Canceled, Rejected };
-enum class FillType { Queue, Through, Cross };
+enum class FillType { Queue, Through, Cross, Taker };
 // L2 cannot show our queue position, so fills are simulated under several assumptions
 // (design §8). All of them fill on trades printed beyond the order price.
 //  conservative: queue 2x displayed, depleted only by nq, cancellations never help.
@@ -39,11 +40,16 @@ struct PaperOrder {
     PaperState state{PaperState::PendingAck};
     std::int64_t price_ticks{0}, quantity_steps{0}, filled_steps{0};
     std::int64_t queue_ahead_steps{0}, queue_at_submit_steps{0}, queue_at_ack_steps{0};
+    std::int64_t displayed_at_submit_steps{0},ofi_250ms_at_submit_steps{0};
+    double microprice_bps_at_submit{0},obi_l1_at_submit{0};
     std::int64_t cross_credited_steps{0};
     // arrival_ns: estimated exchange arrival (submit + half the ACK round trip). Market
     // events are compared with it on the exchange timeline when they carry one.
     std::int64_t submit_ns{0}, arrival_ns{0}, ack_due_ns{0}, cancel_due_ns{0};
+    bool arrived{false}; // exchange-side GTX check has run; may fill before local ACK
     bool acknowledged{false};
+    bool reduce_only{false};
+    bool arrival_book_unknown{false};
     bool ack_book_unknown{false}; // no synced book at ACK: exchange outcome unknown, kept live
     bool trade_through{false};    // filled by trades printed beyond our price
     bool book_cross{false};       // filled by opposite quotes reaching our price
@@ -67,7 +73,10 @@ public:
     explicit PaperBroker(PaperLimits limits);
     std::uint64_t submit(PaperSide side, std::int64_t price_ticks,
                          std::int64_t quantity_steps, const MarketEngine& market,
-                         std::int64_t now_ns);
+                         std::int64_t now_ns, bool reduce_only=false);
+    // Paper emergency exit at the opposite best quote. Requires enough displayed size,
+    // no in-flight orders and a known, healthy book; never used for opening exposure.
+    std::uint64_t flatten(const MarketEngine& market,std::int64_t now_ns);
     bool cancel(std::uint64_t id, std::int64_t now_ns);
     // Requests a cancel for every exposed order without one in flight.
     std::size_t cancel_all(std::int64_t now_ns);
@@ -83,7 +92,9 @@ public:
     [[nodiscard]] const std::vector<PaperFill>& fills() const noexcept { return fills_; }
     [[nodiscard]] const PaperLimits& limits() const noexcept { return limits_; }
     [[nodiscard]] std::int64_t position_steps() const noexcept { return position_steps_; }
+    [[nodiscard]] double position_entry_ticks() const noexcept { return position_entry_ticks_; }
     [[nodiscard]] std::int64_t total_fill_steps() const noexcept { return total_fill_steps_; }
+    [[nodiscard]] std::uint64_t late_fills() const noexcept { return late_fills_; }
     [[nodiscard]] static bool exposed(const PaperOrder& order) noexcept;
 private:
     [[nodiscard]] bool live(const PaperOrder& order) const noexcept;
@@ -95,10 +106,13 @@ private:
     // Indices of exposed orders, oldest first; at most one per side, so per-event work
     // does not grow with the order history.
     std::vector<std::size_t> exposed_;
+    std::multimap<std::int64_t,std::size_t> canceled_by_due_; // for late exchange-time prints
     std::vector<PaperFill> fills_;
     std::uint64_t next_id_{1};
     std::uint64_t last_trade_id_{0};
     std::int64_t position_steps_{0}, total_fill_steps_{0};
+    double position_entry_ticks_{0};
+    std::uint64_t late_fills_{0};
 };
 std::string_view paper_state_name(PaperState state) noexcept;
 std::string_view fill_type_name(FillType type) noexcept;

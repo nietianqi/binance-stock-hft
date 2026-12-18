@@ -113,6 +113,45 @@ bool json_bool(std::string_view token) {
     if (token=="true") return true; if (token=="false") return false;
     throw std::invalid_argument("invalid JSON boolean");
 }
+std::vector<std::string> json_string_array(std::string_view token) {
+    Cursor c{token}; c.expect('[');
+    std::vector<std::string> out;
+    if (!c.take(']')) {
+        do {
+            if (out.size() >= 128) throw std::invalid_argument("JSON string array too large");
+            out.emplace_back(json_string(c.slice()));
+        } while (c.take(','));
+        c.expect(']');
+    }
+    c.ws(); if (c.i != token.size()) throw std::invalid_argument("trailing JSON array data");
+    return out;
+}
+std::vector<std::int64_t> json_i64_array(std::string_view token) {
+    Cursor c{token}; c.expect('[');
+    std::vector<std::int64_t> out;
+    if (!c.take(']')) {
+        do {
+            if (out.size() >= 128) throw std::invalid_argument("JSON integer array too large");
+            out.push_back(json_i64(c.slice()));
+        } while (c.take(','));
+        c.expect(']');
+    }
+    c.ws(); if (c.i != token.size()) throw std::invalid_argument("trailing JSON array data");
+    return out;
+}
+std::vector<std::string_view> json_array_elements(std::string_view token,std::size_t max_elements){
+    Cursor c{token};c.expect('[');
+    std::vector<std::string_view> out;
+    if(!c.take(']')){
+        do{
+            if(out.size()>=max_elements)throw std::invalid_argument("JSON array too large");
+            out.push_back(c.slice());
+        }while(c.take(','));
+        c.expect(']');
+    }
+    c.ws();if(c.i!=token.size())throw std::invalid_argument("trailing JSON array data");
+    return out;
+}
 
 InstrumentRules parse_instrument_rules(std::string_view json, std::string_view expected_symbol) {
     Cursor c{required(json,"symbols")}; c.expect('[');
@@ -128,7 +167,8 @@ InstrumentRules parse_instrument_rules(std::string_view json, std::string_view e
             throw std::invalid_argument("symbol is not a TradFi perpetual");
         InstrumentRules r; r.symbol=std::string(expected_symbol);
         if (auto types=json_member(symbol,"orderTypes"); !types.empty())
-            for_each_string(types,[&](std::string_view v){ if (v=="LIMIT") r.limit_order=true; });
+            for_each_string(types,[&](std::string_view v){ if (v=="LIMIT") r.limit_order=true;
+                if(v=="MARKET")r.market_order=true; });
         if (auto tifs=json_member(symbol,"timeInForce"); !tifs.empty())
             for_each_string(tifs,[&](std::string_view v){ if (v=="GTX") r.post_only_gtx=true; if (v=="IOC") r.ioc=true; });
         Cursor f{required(symbol,"filters")}; f.expect('[');

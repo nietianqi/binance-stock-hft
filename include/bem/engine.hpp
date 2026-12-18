@@ -62,6 +62,7 @@ public:
     [[nodiscard]] std::uint64_t bbo_checks() const noexcept { return bbo_checks_; }
     [[nodiscard]] std::uint64_t bbo_mismatches() const noexcept { return bbo_mismatches_; }
     [[nodiscard]] bool bbo_faulted() const noexcept { return bbo_fault_; }
+    [[nodiscard]] std::uint64_t flow_overflows() const noexcept { return features_.flow_overflows(); }
 private:
     void after_book_change(std::int64_t receive_ns, std::int64_t exchange_ms);
     void set_top(const TopOfBook& top);

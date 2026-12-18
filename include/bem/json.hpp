@@ -2,8 +2,10 @@
 #include "bem/decimal.hpp"
 #include "bem/rules.hpp"
 #include "bem/types.hpp"
+#include <cstddef>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace bem {
 // Small bounded, zero-copy JSON scanner for the Binance fields used here. It
@@ -13,6 +15,9 @@ std::string_view json_string(std::string_view token);
 std::uint64_t json_u64(std::string_view token);
 std::int64_t json_i64(std::string_view token);
 bool json_bool(std::string_view token);
+std::vector<std::string> json_string_array(std::string_view token);
+std::vector<std::int64_t> json_i64_array(std::string_view token);
+std::vector<std::string_view> json_array_elements(std::string_view token,std::size_t max_elements=8192);
 
 InstrumentRules parse_instrument_rules(std::string_view json, std::string_view expected_symbol);
 Grid parse_exchange_grid(std::string_view json, std::string_view expected_symbol);

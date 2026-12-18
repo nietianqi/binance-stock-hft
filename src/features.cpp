@@ -25,6 +25,11 @@ template<class Ring, class F> void scan(const Ring& r, std::int64_t now_ns, F&& 
 }
 }
 void FeatureEngine::Ring::push(Sample s) noexcept {
+    if(count==items.size() && s.ns>=items[next].ns &&
+       s.ns-items[next].ns<=kFlowWindowsNs.back()){
+        ++overflows;
+        truncated_until_ns=s.ns+kFlowWindowsNs.back();
+    }
     items[next] = s; next = (next + 1) % items.size(); count = std::min(count + 1, items.size());
 }
 void FeatureEngine::reset() noexcept {
@@ -51,6 +56,8 @@ void FeatureEngine::on_top(const TopOfBook& top) noexcept {
 Features FeatureEngine::compute(const TopOfBook& top, const OrderBook& book, std::int64_t now_ns) const noexcept {
     Features f;
     f.last_trade_id = last_trade_id_; f.last_trade_ns = last_trade_ns_;
+    const auto truncated_until=std::max(trades_.truncated_until_ns,ofi_.truncated_until_ns);
+    f.flow_truncated=truncated_until>0 && now_ns<=truncated_until;
     if (book.state() != DataState::Synced || book.bids().empty() || book.asks().empty() || !top.valid()) return f;
     f.top_update_id = top.update_id; f.top_receive_ns = top.receive_mono_ns;
     f.top_from_ticker = top.source == TopOfBook::Source::Ticker;

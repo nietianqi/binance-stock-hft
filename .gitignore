@@ -1,3 +1,5 @@
 /build/
 /.doc_work/
 *.bem
+configs/*.local.json
+/state/

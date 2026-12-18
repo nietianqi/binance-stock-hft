@@ -31,6 +31,7 @@ struct Features {
     std::array<double,4> trade_imbalance{};  // signed / total aggressor quantity per window
     std::array<std::int64_t,4> ofi_steps{};  // L1 order-flow imbalance per window
     double trade_imbalance_1s{0};
+    bool flow_truncated{false}; // a 1s flow window lost samples from the bounded rings
 };
 
 class FeatureEngine {
@@ -40,14 +41,17 @@ public:
     // Every change of the top of book, from depth or bookTicker, feeds L1 OFI.
     void on_top(const TopOfBook& top) noexcept;
     [[nodiscard]] Features compute(const TopOfBook& top, const OrderBook& book, std::int64_t now_ns) const noexcept;
+    [[nodiscard]] std::uint64_t flow_overflows() const noexcept { return trades_.overflows+ofi_.overflows; }
 private:
     struct Sample { std::int64_t ns; std::int64_t value; };
     // Allocated once at construction; keeps the engine small enough for the stack.
     struct Ring {
         std::vector<Sample> items=std::vector<Sample>(4096);
         std::size_t next{0}, count{0};
+        std::uint64_t overflows{0};
+        std::int64_t truncated_until_ns{0};
         void push(Sample s) noexcept;
-        void clear() noexcept { next=0; count=0; }
+        void clear() noexcept { next=0; count=0; overflows=0; truncated_until_ns=0; }
     };
     Ring trades_, ofi_;
     std::uint64_t last_trade_id_{0};
